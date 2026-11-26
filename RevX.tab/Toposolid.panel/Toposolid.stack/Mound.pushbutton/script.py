@@ -42,8 +42,8 @@ if TopographySurface is None:
 # ----------------------------------------------------------
 # SETTINGS
 # ----------------------------------------------------------
-MIN_SPACING = 0.75           # ft – finest mesh spacing allowed
-MAX_GRID_POINTS = 8000       # interior mesh points (more = smoother, slower)
+MIN_SPACING = 0.15           # ft (~45 mm) – finest mesh spacing allowed
+MAX_GRID_POINTS = 14000      # interior mesh points (more = smoother, slower)
 CONTROL_POINTS = 300         # points used to solve the spline
 OVERSHOOT = 0.05             # allowed rise above top contour (x relief)
 SMOOTHNESS = 1e-5            # spline relaxation: higher = softer, less exact (0 = exact)
@@ -52,8 +52,8 @@ SMOOTH_STRENGTH = 0.5        # 0..1 blend toward neighbour average per pass
 EXACT_CONTOURS = True        # True = keep contour points at exact elevation
 CROWN_FACTOR = 0.35          # top of the mound domes up by this x (top step height); 0 = flat top
 ISO_INTERVAL_MM = 100.0      # in-between contour lines are built every X mm
-                             # (set the same value in Manage > Additional Settings >
-                             #  Contour Line Display so Revit draws them on these lines)
+                             # (then set the same interval in the Toposolid type:
+                             #  Edit Type > Contour Display > Edit)
                              # 0 = turn the in-between lines off
 
 # ----------------------------------------------------------
@@ -592,19 +592,26 @@ for p in contour_pts:
 bx = [p[0] for p in boundary_poly]
 by = [p[1] for p in boundary_poly]
 
+# ---- regular grid of surface heights (evaluated once, reused below) ----
+x0 = min(bx)
+y0 = min(by)
+ni = int(math.ceil((max(bx) - x0) / spacing)) + 1
+nj = int(math.ceil((max(by) - y0) / spacing)) + 1
+gz = {}
+for i in range(ni + 1):
+    gx = x0 + i * spacing
+    for j in range(nj + 1):
+        gy = y0 + j * spacing
+        if point_in_poly(gx, gy, boundary_poly):
+            gz[(i, j)] = surface_z(gx, gy)
+
 # ---- in-between contour lines: slice the smooth surface at every interval ----
 iso_count = [0]
 if ISO_INTERVAL_MM and ISO_INTERVAL_MM > 0:
     step = ISO_INTERVAL_MM / 304.8
-    iso_sp = spacing * 0.8
-    x0 = min(bx)
-    y0 = min(by)
-    ni = int(math.ceil((max(bx) - x0) / iso_sp)) + 1
-    nj = int(math.ceil((max(by) - y0) / iso_sp)) + 1
 
     # elevations that already have a picked contour -> skip those levels
     picked_levels = set(int(round(p.Z * 1000.0)) for p in contour_pts)
-    picked_list = sorted(picked_levels)
 
     def level_is_picked(L):
         k = int(round(L * 1000.0))
@@ -612,15 +619,6 @@ if ISO_INTERVAL_MM and ISO_INTERVAL_MM > 0:
             if (k + d) in picked_levels:
                 return True
         return False
-
-    # grid node heights (only inside the footprint)
-    gz = {}
-    for i in range(ni + 1):
-        gx = x0 + i * iso_sp
-        for j in range(nj + 1):
-            gy = y0 + j * iso_sp
-            if point_in_poly(gx, gy, boundary_poly):
-                gz[(i, j)] = surface_z(gx, gy)
 
     def add_iso(xa, ya, za, xb, yb, zb):
         lo, hi = (za, zb) if za < zb else (zb, za)
@@ -643,25 +641,22 @@ if ISO_INTERVAL_MM and ISO_INTERVAL_MM > 0:
             k += 1
 
     for (i, j), za in list(gz.items()):
-        xa = x0 + i * iso_sp
-        ya = y0 + j * iso_sp
+        xa = x0 + i * spacing
+        ya = y0 + j * spacing
         zr = gz.get((i + 1, j))
         if zr is not None:
-            add_iso(xa, ya, za, xa + iso_sp, ya, zr)
+            add_iso(xa, ya, za, xa + spacing, ya, zr)
         zu = gz.get((i, j + 1))
         if zu is not None:
-            add_iso(xa, ya, za, xa, ya + iso_sp, zu)
+            add_iso(xa, ya, za, xa, ya + spacing, zu)
 
-x = min(bx) + spacing * 0.5
-while x <= max(bx):
-    y = min(by) + spacing * 0.5
-    while y <= max(by):
-        if point_in_poly(x, y, boundary_poly) \
-                and min_dist_to_poly_edges(x, y, boundary_poly) > spacing * 0.5 \
-                and not near_occupied(x, y, spacing * 0.6):
-            mesh.append([x, y, surface_z(x, y), False])
-        y += spacing
-    x += spacing
+# ---- fill the rest with grid points (heights already computed) ----
+for (i, j), zg in gz.items():
+    x = x0 + i * spacing
+    y = y0 + j * spacing
+    if min_dist_to_poly_edges(x, y, boundary_poly) > spacing * 0.5 \
+            and not near_occupied(x, y, spacing * 0.6):
+        mesh.append([x, y, zg, False])
 
 # ---- smoothing passes: remove sudden steps / ripples ----
 nbr_hash = {}
