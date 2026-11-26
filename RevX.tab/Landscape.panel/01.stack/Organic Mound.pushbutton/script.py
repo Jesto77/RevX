@@ -14,10 +14,11 @@ Smoothing uses a quintic smooth-step blended with a Gaussian falloff
 for a natural real-world hill profile with no flat top, no centre spike,
 and a gentle zero-gradient landing at the boundary edge.
 
-Points are laid out in ROWS THAT FOLLOW THE BOUNDARY (inward offsets of the
-boundary loop, staggered half a step) instead of a square X/Y grid, so the
-surface comes out as a smooth wave of points. If the offset rows cannot be
-built for a given boundary, the original square grid is used as a fallback.
+Points sit on an even staggered (triangular) lattice. Each point gets its height
+from the exact distance to the boundary, then the whole field is smoothed with the
+boundary held at grade, so narrow necks and tails cannot spike. The peak height
+stays exactly what was typed (Max Height Mode). If the field cannot be built for a
+given boundary, the original square grid is used as a fallback.
 
 Compatible: Revit 2018-2025+  |  IronPython 2.7 (PyRevit)
 """
@@ -25,9 +26,9 @@ Compatible: Revit 2018-2025+  |  IronPython 2.7 (PyRevit)
 from pyrevit import revit, forms, script
 from Autodesk.Revit.DB import (
     FilteredElementCollector, Level, Transaction,
-    CurveLoop, XYZ, Line, Arc,
+    CurveLoop, XYZ, Line, Arc, ModelCurve,
 )
-from Autodesk.Revit.UI.Selection import ObjectType
+from Autodesk.Revit.UI.Selection import ObjectType, ISelectionFilter
 from System.Collections.Generic import List
 import math
 
@@ -629,21 +630,213 @@ def create_mound_points_rings(loop, base_z, include_boundary):
     return pts, len(rings)
 
 # ----------------------------------------------------------
+# SMOOTH STAGGERED FIELD  (replaces the offset-row layout)
+# Points sit on an even triangular lattice. Heights come from the exact
+# distance to the boundary through the mound profile, then the whole field is
+# relaxed (Laplacian smoothing, boundary held at grade) so the crease along the
+# middle of narrow parts / necks is rounded off and no spikes can appear.
+# ----------------------------------------------------------
+
+TARGET_POINTS    = 3500    # approx. number of interior points (fewer = lighter model)
+MIN_POINT_STEP   = 0.4     # ft  - never closer than this (~120 mm)
+MAX_POINT_STEP   = 1.6     # ft  - never wider than this (~490 mm)
+SMOOTH_RADIUS    = 0.12    # smoothing reach as a fraction of the biggest inscribed radius
+EDGE_MARGIN      = 0.45    # interior points keep this x spacing away from the boundary
+POLY_STEP_FACTOR = 0.5     # boundary polygon resolution (x point spacing)
+
+
+def _inside_xy(x, y, poly):
+    inside = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and \
+                (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _make_segments(poly):
+    segs = []
+    n = len(poly)
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        segs.append((ax, ay, dx, dy, dx * dx + dy * dy))
+    return segs
+
+
+def _dist_xy(x, y, segs):
+    best = 1e18
+    for (ax, ay, dx, dy, l2) in segs:
+        if l2 < 1e-12:
+            t = 0.0
+        else:
+            t = ((x - ax) * dx + (y - ay) * dy) / l2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+        px = ax + t * dx - x
+        py = ay + t * dy - y
+        d2 = px * px + py * py
+        if d2 < best:
+            best = d2
+    return math.sqrt(best)
+
+
+def build_field(poly, step, target_height_fn, taper, max_height_exact):
+    """poly: [(x, y)] closed boundary, step: lattice spacing (ft).
+    Returns ([(x, y, h, d)], dmax, step)."""
+    segs = _make_segments(poly)
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+    row = step * 0.8660254
+
+    nodes = []          # [x, y, d]
+    index = {}
+    nj = int(math.ceil((maxy - miny) / row)) + 2
+    ni = int(math.ceil((maxx - minx) / step)) + 2
+    for j in range(-1, nj):
+        y = miny + j * row
+        shift = 0.5 * step if (j & 1) else 0.0
+        for i in range(-1, ni):
+            x = minx + i * step + shift
+            if _inside_xy(x, y, poly):
+                index[(i, j)] = len(nodes)
+                nodes.append([x, y, _dist_xy(x, y, segs)])
+    if len(nodes) < 6:
+        return [], 0.0, step
+
+    dmax = max(n[2] for n in nodes)
+    if dmax <= 1e-9:
+        return [], 0.0, step
+    target = target_height_fn(dmax)
+
+    # raw profile
+    h = [mound_height(n[2], dmax, target * taper(n[0], n[1])) for n in nodes]
+    pre_max = max(h)
+
+    # neighbour table (6 per node on a triangular lattice)
+    nbrs = []
+    for (i, j), k in sorted(index.items(), key=lambda kv: kv[1]):
+        if j & 1:
+            cand = [(i - 1, j), (i + 1, j), (i, j - 1), (i + 1, j - 1),
+                    (i, j + 1), (i + 1, j + 1)]
+        else:
+            cand = [(i - 1, j), (i + 1, j), (i - 1, j - 1), (i, j - 1),
+                    (i - 1, j + 1), (i, j + 1)]
+        nbrs.append([index.get(c, -1) for c in cand])
+
+    # relaxation: outside neighbours count as grade (0), so the mound still
+    # lands flat on the boundary while peaks / creases are rounded off
+    lam = 0.75
+    sigma = SMOOTH_RADIUS * dmax
+    passes = int(round(2.0 * sigma * sigma / (lam * step * step)))
+    passes = max(4, min(passes, 150))
+    n_nodes = len(nodes)
+    for _ in range(passes):
+        new = [0.0] * n_nodes
+        for k in range(n_nodes):
+            s = 0.0
+            for m in nbrs[k]:
+                if m >= 0:
+                    s += h[m]
+            new[k] = (1.0 - lam) * h[k] + lam * s / 6.0
+        h = new
+
+    post_max = max(h)
+    if post_max > 1e-9:
+        if max_height_exact:
+            scale = target / post_max          # peak = the height that was typed in
+        else:
+            scale = pre_max / post_max         # keep the slope-mode peak
+        h = [v * scale for v in h]
+
+    out = []
+    keep = EDGE_MARGIN * step
+    for k in range(n_nodes):
+        if nodes[k][2] >= keep:
+            out.append((nodes[k][0], nodes[k][1], h[k], nodes[k][2]))
+    return out, dmax, step
+
+
+def create_mound_points_field(loop, base_z):
+    """Returns (points, spacing_mm) or (None, 0) if the field could not be built."""
+    area = abs(poly_area(sample_loop_by_length(loop, 0.5)))
+    if area <= 1e-9:
+        return None, 0
+    step = math.sqrt(area / (0.866 * TARGET_POINTS))
+    step = max(MIN_POINT_STEP, min(MAX_POINT_STEP, step))
+
+    poly_pts = sample_loop_by_length(loop, max(0.15, step * POLY_STEP_FACTOR))
+    if len(poly_pts) < 8:
+        return None, 0
+    poly = [(p.X, p.Y) for p in poly_pts]
+    taper = build_longitudinal_taper(poly_pts)
+
+    if MAX_HEIGHT_FT is not None:
+        height_fn = lambda dm: MAX_HEIGHT_FT
+        exact = True
+    else:
+        height_fn = lambda dm: dm / SLOPE_RATIO
+        exact = False
+
+    field, dmax, st = build_field(poly, step, height_fn, taper, exact)
+    if not field:
+        return None, 0
+
+    pts = []
+    for p in sample_loop_by_length(loop, st):      # boundary stays at grade
+        pts.append(XYZ(p.X, p.Y, base_z))
+    for (x, y, h, d) in field:
+        pts.append(XYZ(x, y, base_z + h))
+    return pts, int(round(st * 304.8))
+
+# ----------------------------------------------------------
 # SELECT BOUNDARY MODEL LINES
 # ----------------------------------------------------------
 
+class ModelLineFilter(ISelectionFilter):
+    """Only model lines can be picked, so a drag window ignores everything else."""
+    def AllowElement(self, e):
+        try:
+            return isinstance(e, ModelCurve)
+        except Exception:
+            return False
+
+    def AllowReference(self, ref, pt):
+        return False
+
+
+# lines already selected before clicking the button are used as they are
+elem_ids = []
 try:
-    refs = uidoc.Selection.PickObjects(
-        ObjectType.Element,
-        "Select OUTER boundary model lines, then click Finish"
-    )
+    for eid in uidoc.Selection.GetElementIds():
+        if isinstance(doc.GetElement(eid), ModelCurve):
+            elem_ids.append(eid)
 except Exception:
-    script.exit()
+    elem_ids = []
+
+if not elem_ids:
+    try:
+        refs = uidoc.Selection.PickObjects(
+            ObjectType.Element,
+            ModelLineFilter(),
+            "Drag a window around ALL boundary lines (or hover + TAB to chain "
+            "select), then click Finish"
+        )
+    except Exception:
+        script.exit()
+    elem_ids = [r.ElementId for r in refs]
 
 boundary_curves = []
-for ref in refs:
-    el    = doc.GetElement(ref.ElementId)
-    curve = get_curve(el)
+for eid in elem_ids:
+    curve = get_curve(doc.GetElement(eid))
     if curve:
         boundary_curves.append(curve)
 
@@ -686,8 +879,8 @@ graded_pts = None
 ring_count = 0
 if ring_loop is not None:
     try:
-        graded_pts, ring_count = create_mound_points_rings(
-            ring_loop, base_z, not use_toposolid)
+        graded_pts, ring_count = create_mound_points_field(
+            ring_loop, base_z)
     except Exception:
         graded_pts = None
         ring_count = 0
@@ -787,7 +980,7 @@ try:
         "Boundary pts : {}".format(
             mode,
             mode_detail,
-            ("boundary-following rows ({} rows)".format(ring_count)
+            ("smooth staggered field (~{} mm spacing)".format(ring_count)
              if ring_count else "square grid (fallback)"),
             len(graded_pts),
             len(boundary_pts)
