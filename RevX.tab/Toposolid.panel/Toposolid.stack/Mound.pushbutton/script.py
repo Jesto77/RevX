@@ -4,13 +4,18 @@ Smooth Topography / Toposolid from Contour Lines
 Thin-plate-spline (minimum-curvature) surface through the picked contours:
 smooth in every direction, passes through every contour, works for any
 boundary shape (concave / stepped / L-shaped).
+
+The in-between (interval) contour lines are also built as real points:
+the smooth surface is "sliced" at every ISO_INTERVAL_MM and those points are
+added to the mesh, so Revit's displayed contours follow smooth, flowing lines
+(like the model lines) instead of zig-zagging across random triangles.
 """
 
 from __future__ import division
 import math
 from pyrevit import revit, forms, script
 from Autodesk.Revit.DB import *
-from Autodesk.Revit.UI.Selection import ObjectType
+from Autodesk.Revit.UI.Selection import ObjectType, ISelectionFilter
 from System.Collections.Generic import List
 
 doc = revit.doc
@@ -37,14 +42,19 @@ if TopographySurface is None:
 # ----------------------------------------------------------
 # SETTINGS
 # ----------------------------------------------------------
-MIN_SPACING = 1.0            # ft – finest mesh spacing allowed
-MAX_GRID_POINTS = 3500       # interior mesh points (speed vs smoothness)
-CONTROL_POINTS = 260         # points used to solve the spline
-OVERSHOOT = 0.10             # allowed rise above top contour (x relief)
-SMOOTHNESS = 1e-2            # spline relaxation: higher = softer, less exact (0 = exact)
-SMOOTH_PASSES = 6            # mesh smoothing passes (removes steps / ripples)
-SMOOTH_STRENGTH = 0.6        # 0..1 blend toward neighbour average per pass
-EXACT_CONTOURS = False       # True = keep contour points at exact elevation
+MIN_SPACING = 0.75           # ft – finest mesh spacing allowed
+MAX_GRID_POINTS = 8000       # interior mesh points (more = smoother, slower)
+CONTROL_POINTS = 300         # points used to solve the spline
+OVERSHOOT = 0.05             # allowed rise above top contour (x relief)
+SMOOTHNESS = 1e-5            # spline relaxation: higher = softer, less exact (0 = exact)
+SMOOTH_PASSES = 0            # extra mesh smoothing (0 = off; the spline is already smooth)
+SMOOTH_STRENGTH = 0.5        # 0..1 blend toward neighbour average per pass
+EXACT_CONTOURS = True        # True = keep contour points at exact elevation
+CROWN_FACTOR = 0.35          # top of the mound domes up by this x (top step height); 0 = flat top
+ISO_INTERVAL_MM = 100.0      # in-between contour lines are built every X mm
+                             # (set the same value in Manage > Additional Settings >
+                             #  Contour Line Display so Revit draws them on these lines)
+                             # 0 = turn the in-between lines off
 
 # ----------------------------------------------------------
 # CURVE HELPERS
@@ -322,52 +332,89 @@ def dedupe_xy(points, tol):
 # MAIN EXECUTION
 # ----------------------------------------------------------
 
-# 1. Pick Contours
-try:
-    refs = uidoc.Selection.PickObjects(
-        ObjectType.Element,
-        "1/2  Select CONTOUR model lines, then click Finish"
-    )
-except Exception:
-    script.exit()
+# 1. Select ALL mound model lines in one go
+class ModelLineFilter(ISelectionFilter):
+    """Only model lines can be picked, so a drag window ignores everything else."""
+    def AllowElement(self, e):
+        try:
+            return isinstance(e, ModelCurve)
+        except Exception:
+            return False
 
-model_curves = [get_curve(doc.GetElement(r.ElementId)) for r in refs
-                if get_curve(doc.GetElement(r.ElementId))]
-if not model_curves:
-    forms.alert("No valid contour curves detected.", exitscript=True)
+    def AllowReference(self, ref, pt):
+        return False
 
-# 2. Pick Boundary
-try:
-    brefs = uidoc.Selection.PickObjects(
-        ObjectType.Element,
-        "2/2  Select OUTER boundary model lines, then click Finish"
-    )
-except Exception:
-    script.exit()
+def mm(v):
+    return int(round(v * 304.8))
 
-boundary_curves = [get_curve(doc.GetElement(r.ElementId)) for r in brefs
-                   if get_curve(doc.GetElement(r.ElementId))]
-if not boundary_curves:
-    forms.alert("No boundary curves found.", exitscript=True)
-
-all_z = []
-for crv in model_curves:
+def curve_z_range(crv):
+    """Lowest / highest Z along the WHOLE curve."""
+    zs = []
     try:
-        all_z.append(crv.GetEndPoint(0).Z)
+        zs = [p.Z for p in densify_curve(crv, 1.0)]
     except Exception:
-        pass
-if not all_z:
-    forms.alert("Could not read contour elevations.", exitscript=True)
-base_z = min(all_z)
-top_z = max(all_z)
+        zs = []
+    if not zs:
+        try:
+            zs = [crv.GetEndPoint(0).Z, crv.GetEndPoint(1).Z]
+        except Exception:
+            zs = []
+    return (min(zs), max(zs)) if zs else None
+
+elem_ids = []
+try:
+    for eid in uidoc.Selection.GetElementIds():
+        if isinstance(doc.GetElement(eid), ModelCurve):
+            elem_ids.append(eid)
+except Exception:
+    elem_ids = []
+
+if not elem_ids:      # nothing pre-selected -> ask for a drag window
+    try:
+        refs = uidoc.Selection.PickObjects(
+            ObjectType.Element, ModelLineFilter(),
+            "Drag a window around ALL mound lines (contours + outer boundary), "
+            "or hover + TAB to chain-select, then click Finish")
+    except Exception:
+        script.exit()
+    elem_ids = [r.ElementId for r in refs]
+
+data = []      # (curve, zmin, zmax)
+for eid in elem_ids:
+    crv = get_curve(doc.GetElement(eid))
+    if crv:
+        r = curve_z_range(crv)
+        if r:
+            data.append((crv, r[0], r[1]))
+if not data:
+    forms.alert("No model lines selected.", exitscript=True)
+
+base_z = min(d[1] for d in data)
+top_z = max(d[2] for d in data)
 relief = top_z - base_z
+
 if relief < 1e-6:
-    forms.alert("All contours are at the same elevation.", exitscript=True)
+    forms.alert(
+        "All selected lines are at the same elevation ({} mm).\n\n"
+        "A model line takes its height from the work plane it was drawn on. "
+        "Put each contour at its own height, then run again.".format(mm(base_z)),
+        title="Mound", exitscript=True)
+
+# lowest-level lines = outer boundary, everything above = contours
+LEVEL_TOL = 0.01      # ft
+boundary_curves = [c for c, lo, hi in data if hi <= base_z + LEVEL_TOL]
+model_curves = [c for c, lo, hi in data if hi > base_z + LEVEL_TOL]
+top_curves = [c for c, lo, hi in data if lo >= top_z - LEVEL_TOL]
+all_levels = sorted(set(round(v, 2) for d in data for v in (d[1], d[2])))
+lower_z = base_z
+for lv in all_levels:
+    if lv < top_z - 0.02:
+        lower_z = max(lower_z, lv)
 
 loop = build_boundary_loop(boundary_curves, base_z)
 if loop is None:
-    forms.alert("Boundary lines must form a single continuous closed shape.",
-                exitscript=True)
+    forms.alert("The lowest-level lines (mound base / outer boundary) must "
+                "form a single continuous closed shape.", exitscript=True)
 
 boundary_poly = []
 for crv in loop:
@@ -412,6 +459,72 @@ for b in ctrl_b:
         filtered_b.append(b)
 ctrl_all = ctrl + filtered_b
 
+# ---- crown: gently dome the top so the mound does not end in a flat plateau ----
+crown_h = CROWN_FACTOR * (top_z - lower_z)
+
+def crown_points(poly, step):
+    xs_ = [p[0] for p in poly]
+    ys_ = [p[1] for p in poly]
+    cand = []
+    while True:
+        cand = []
+        x_ = min(xs_) + step * 0.5
+        while x_ <= max(xs_):
+            y_ = min(ys_) + step * 0.5
+            while y_ <= max(ys_):
+                if point_in_poly(x_, y_, poly):
+                    cand.append((x_, y_, min_dist_to_poly_edges(x_, y_, poly)))
+                y_ += step
+            x_ += step
+        if len(cand) <= 80:
+            break
+        step *= 1.3
+    if not cand:
+        cxm = sum(xs_) / float(len(xs_))
+        cym = sum(ys_) / float(len(ys_))
+        if point_in_poly(cxm, cym, poly):
+            return [XYZ(cxm, cym, top_z + crown_h)]
+        return []
+    dmax = max(c[2] for c in cand)
+    if dmax < 1e-9:
+        return []
+    out_ = []
+    for (x_, y_, d_) in cand:
+        if d_ >= ctrl_sp * 0.9 or d_ == dmax:
+            out_.append(XYZ(x_, y_, top_z + crown_h *
+                            math.sin(math.pi * 0.5 * min(1.0, d_ / dmax))))
+    return out_
+
+if crown_h > 1e-6 and top_curves:
+    top_polys = []
+    open_top = []
+    for c_ in top_curves:
+        closed_ = False
+        try:
+            closed_ = bool(c_.IsClosed)
+            if not closed_ and c_.IsBound:
+                closed_ = c_.GetEndPoint(0).DistanceTo(c_.GetEndPoint(1)) < 0.01
+        except Exception:
+            pass
+        if closed_:
+            try:
+                top_polys.append([(p.X, p.Y) for p in c_.Tessellate()[:-1]])
+            except Exception:
+                pass
+        else:
+            open_top.append(c_)
+    if open_top:
+        tl = build_boundary_loop(open_top, top_z)
+        if tl is not None:
+            tp = []
+            for c_ in tl:
+                for p in c_.Tessellate()[:-1]:
+                    tp.append((p.X, p.Y))
+            top_polys.append(tp)
+    for tp in top_polys:
+        if len(tp) >= 3:
+            ctrl_all.extend(crown_points(tp, ctrl_sp * 1.2))
+
 if len(ctrl_all) < 4:
     forms.alert("Not enough contour points to build a surface.",
                 exitscript=True)
@@ -443,7 +556,7 @@ except Exception as e:
 def surface_z(x, y):
     z = base_z + z_fun(nx(x), ny(y)) * relief
     lo = base_z
-    hi = top_z + relief * OVERSHOOT
+    hi = top_z + crown_h + relief * OVERSHOOT
     if z < lo:
         z = lo
     elif z > hi:
@@ -478,6 +591,67 @@ for p in contour_pts:
 
 bx = [p[0] for p in boundary_poly]
 by = [p[1] for p in boundary_poly]
+
+# ---- in-between contour lines: slice the smooth surface at every interval ----
+iso_count = [0]
+if ISO_INTERVAL_MM and ISO_INTERVAL_MM > 0:
+    step = ISO_INTERVAL_MM / 304.8
+    iso_sp = spacing * 0.8
+    x0 = min(bx)
+    y0 = min(by)
+    ni = int(math.ceil((max(bx) - x0) / iso_sp)) + 1
+    nj = int(math.ceil((max(by) - y0) / iso_sp)) + 1
+
+    # elevations that already have a picked contour -> skip those levels
+    picked_levels = set(int(round(p.Z * 1000.0)) for p in contour_pts)
+    picked_list = sorted(picked_levels)
+
+    def level_is_picked(L):
+        k = int(round(L * 1000.0))
+        for d in (-4, -3, -2, -1, 0, 1, 2, 3, 4):
+            if (k + d) in picked_levels:
+                return True
+        return False
+
+    # grid node heights (only inside the footprint)
+    gz = {}
+    for i in range(ni + 1):
+        gx = x0 + i * iso_sp
+        for j in range(nj + 1):
+            gy = y0 + j * iso_sp
+            if point_in_poly(gx, gy, boundary_poly):
+                gz[(i, j)] = surface_z(gx, gy)
+
+    def add_iso(xa, ya, za, xb, yb, zb):
+        lo, hi = (za, zb) if za < zb else (zb, za)
+        if hi - lo < 1e-9:
+            return
+        k = int(math.floor((lo - base_z) / step)) + 1
+        while True:
+            L = base_z + k * step
+            if L > hi or L > top_z + crown_h:
+                break
+            if L > lo and not level_is_picked(L):
+                t = (L - za) / (zb - za)
+                px = xa + t * (xb - xa)
+                py = ya + t * (yb - ya)
+                if min_dist_to_poly_edges(px, py, boundary_poly) > spacing * 0.5 \
+                        and not near_occupied(px, py, spacing * 0.35):
+                    mesh.append([px, py, L, True])       # locked: exact level
+                    occupied.setdefault(occ_key(px, py), []).append((px, py))
+                    iso_count[0] += 1
+            k += 1
+
+    for (i, j), za in list(gz.items()):
+        xa = x0 + i * iso_sp
+        ya = y0 + j * iso_sp
+        zr = gz.get((i + 1, j))
+        if zr is not None:
+            add_iso(xa, ya, za, xa + iso_sp, ya, zr)
+        zu = gz.get((i, j + 1))
+        if zu is not None:
+            add_iso(xa, ya, za, xa, ya + iso_sp, zu)
+
 x = min(bx) + spacing * 0.5
 while x <= max(bx):
     y = min(by) + spacing * 0.5
