@@ -231,13 +231,21 @@ class DivideWindow(forms.WPFWindow):
 
         self.result_ok = False
         self.link_images = False
-        self.standard_mode = False
         self.max_capacity = 0
         self.adjust_rows = False
         self.adjust_cols = False
 
         self.row_strips = []
         self.col_strips = []
+
+        # Text types chosen for the Header (row 1) and Label (row 3) text
+        self.header_type_id = None
+        self.label_type_id = None
+        self.text_ui_ready = False
+        self.text_type_map = get_text_type_map()
+        self.HeaderTypeCombo = None
+        self.LabelTypeCombo = None
+        self._build_text_type_ui()  # XAML combos need no extra setup beyond filling
 
         self.RowsBox.Text = "9"
         self.ColsBox.Text = "5"
@@ -279,6 +287,33 @@ class DivideWindow(forms.WPFWindow):
             self.ColAdjustCheck.Unchecked += self.on_change
 
         self.draw_preview()
+
+    def _build_text_type_ui(self):
+        """Fill the two text-type dropdowns that live in ui.xaml
+        (inside the row Custom-pattern panel)."""
+        try:
+            names = [DEFAULT_TYPE_LABEL] + sorted(self.text_type_map.keys())
+            self.HeaderTypeCombo = self.FindName("HeaderTypeCombo")
+            self.LabelTypeCombo = self.FindName("LabelTypeCombo")
+            if self.HeaderTypeCombo is None or self.LabelTypeCombo is None:
+                self.text_ui_ready = False
+                return
+            for cb in (self.HeaderTypeCombo, self.LabelTypeCombo):
+                cb.Items.Clear()
+                for n in names:
+                    cb.Items.Add(n)
+                cb.SelectedIndex = 0
+            self.text_ui_ready = True
+        except Exception:
+            self.text_ui_ready = False
+
+    def _combo_type_id(self, combo):
+        try:
+            if combo is None or combo.SelectedItem is None:
+                return None
+            return self.text_type_map.get(str(combo.SelectedItem))
+        except Exception:
+            return None
 
     def _row_adjust(self):
         try:
@@ -420,6 +455,8 @@ class DivideWindow(forms.WPFWindow):
                 self.result_ok = False
                 return False
             self.max_capacity = (len(rs) // 3) * len(cs)
+            self.header_type_id = self._combo_type_id(self.HeaderTypeCombo)
+            self.label_type_id = self._combo_type_id(self.LabelTypeCombo)
         return True
 
     def create_click(self, sender, args):
@@ -428,26 +465,6 @@ class DivideWindow(forms.WPFWindow):
 
     def link_images_click(self, sender, args):
         if self._store_results(True):
-            self.Close()
-
-    def standard_click(self, sender, args):
-        """Preset: rows custom 20,100,20 x5 | columns equal, 5 | then Link Images."""
-        try:
-            # Values first, then the mode switches (mode change redraws the preview)
-            self.RowSizesBox.Text = "20, 100, 20"
-            self.RowRepeatBox.Text = "5"
-            self.ColsBox.Text = "5"
-            try:
-                self.RowAdjustCheck.IsChecked = True
-            except Exception:
-                pass
-            self.RowCustomRadio.IsChecked = True
-            self.ColEqualRadio.IsChecked = True
-        except Exception as ex:
-            forms.alert("Could not apply the Standard preset:\n{}".format(ex), warn_icon=True)
-            return
-        if self._store_results(True):
-            self.standard_mode = True
             self.Close()
 
     def cancel_click(self, sender, args):
@@ -822,6 +839,62 @@ def get_default_text_type_id():
     return t_id
 
 
+DEFAULT_TYPE_LABEL = "(Default text type)"
+
+
+def get_type_name(el):
+    """Robust element-type name (plain .Name can fail in IronPython)."""
+    try:
+        nm = DB.Element.Name.GetValue(el)
+        if nm:
+            return str(nm)
+    except Exception:
+        pass
+    try:
+        p = el.get_Parameter(DB.BuiltInParameter.SYMBOL_NAME_PARAM)
+        if p:
+            nm = p.AsString()
+            if nm:
+                return str(nm)
+    except Exception:
+        pass
+    try:
+        nm = el.Name
+        if nm:
+            return str(nm)
+    except Exception:
+        pass
+    return None
+
+
+def get_text_type_map():
+    """{name: ElementId} of every TextNoteType in the project."""
+    result = {}
+    try:
+        types = list(FilteredElementCollector(doc).OfClass(DB.TextNoteType).ToElements())
+    except Exception:
+        types = []
+    for t in types:
+        nm = get_type_name(t)
+        if nm:
+            result[nm] = t.Id
+    return result
+
+
+def pick_text_types_fallback(type_map):
+    """Used only if the dropdowns could not be added to the dialog."""
+    names = [DEFAULT_TYPE_LABEL] + sorted(type_map.keys())
+    h = forms.SelectFromList.show(names, title="Text type for HEADER (row 1)",
+                                  button_name="Use This Type")
+    if h is None:
+        sys.exit()
+    l = forms.SelectFromList.show(names, title="Text type for LABEL (row 3)",
+                                  button_name="Use This Type")
+    if l is None:
+        sys.exit()
+    return type_map.get(h), type_map.get(l)
+
+
 def _center_text_vertically(tn, target_cy, anchor_y):
     """Move a TextNote vertically so the middle of its box sits at target_cy.
 
@@ -853,43 +926,6 @@ def _center_text_vertically(tn, target_cy, anchor_y):
             DB.ElementTransformUtils.MoveElement(doc, tn.Id, XYZ(0, dy, 0))
         except Exception:
             pass
-
-
-# Standard-preset text styles (size in mm on paper)
-STD_HEADER_TYPE = "Palette Header 5mm Bold"
-STD_LABEL_TYPE = "Palette Label 4mm"
-
-
-def get_or_create_text_type(name, size_mm, bold):
-    """Find (or duplicate from the default text type) a TextNoteType with the
-    given size / bold setting and return its ElementId."""
-    tnt = None
-    for t in FilteredElementCollector(doc).OfClass(DB.TextNoteType):
-        try:
-            if t.Name == name:
-                tnt = t
-                break
-        except Exception:
-            pass
-    if tnt is None:
-        base_id = get_default_text_type_id()
-        base = doc.GetElement(base_id)
-        if base is None:
-            raise Exception("No Text Type found in the project to duplicate.")
-        tnt = base.Duplicate(name)
-
-    p = tnt.get_Parameter(DB.BuiltInParameter.TEXT_SIZE)
-    if p and not p.IsReadOnly:
-        p.Set(mm_to_internal(size_mm))
-    p = tnt.get_Parameter(DB.BuiltInParameter.TEXT_STYLE_BOLD)
-    if p and not p.IsReadOnly:
-        p.Set(1 if bold else 0)
-    for bip in (DB.BuiltInParameter.TEXT_STYLE_ITALIC,
-                DB.BuiltInParameter.TEXT_STYLE_UNDERLINE):
-        p = tnt.get_Parameter(bip)
-        if p and not p.IsReadOnly:
-            p.Set(0)
-    return tnt.Id
 
 
 def place_text(cell, text_string, is_header, type_id=None):
@@ -1011,10 +1047,10 @@ def populate_grid(cells, image_data, header_type_id=None, label_type_id=None):
 
 
 # =============================================================================
-# STANDARD MODE: header continuity
+# LINK IMAGES: header continuity
 # =============================================================================
 def header_continuity_gaps(image_data, num_cols):
-    """Standard mode: where two neighbouring items in the same block belong to
+    """Link Images: where two neighbouring items in the same block belong to
     the same category, the vertical line between them must be left out of the
     HEADER row so the category header runs continuously over its images.
 
@@ -1085,15 +1121,24 @@ def main():
         if not image_data:
             forms.alert("No images selected — creating empty grid only.")
 
+    # Text types picked in the dialog (None = project default text type)
+    chosen_header_tid = chosen_label_tid = None
+    if win.link_images and image_data:
+        if win.text_ui_ready:
+            chosen_header_tid = win.header_type_id
+            chosen_label_tid = win.label_type_id
+        else:
+            chosen_header_tid, chosen_label_tid = pick_text_types_fallback(win.text_type_map)
+
     lines = [
         Line.CreateBound(XYZ(grid_min_x, grid_min_y, z), XYZ(grid_max_x, grid_min_y, z)),
         Line.CreateBound(XYZ(grid_max_x, grid_min_y, z), XYZ(grid_max_x, grid_max_y, z)),
         Line.CreateBound(XYZ(grid_max_x, grid_max_y, z), XYZ(grid_min_x, grid_max_y, z)),
         Line.CreateBound(XYZ(grid_min_x, grid_max_y, z), XYZ(grid_min_x, grid_min_y, z)),
     ]
-    # Standard mode: keep the category header continuous over its images
+    # Link Images: keep the category header continuous over its images
     gaps = {}
-    if win.standard_mode and image_data:
+    if win.link_images and image_data:
         gaps = header_continuity_gaps(image_data, len(x_edges) - 1)
     for i in range(1, len(x_edges) - 1):
         x = x_edges[i]
@@ -1114,11 +1159,7 @@ def main():
 
         if win.link_images and image_data:
             cells = get_grid_cells_from_edges(x_edges, y_edges, z)
-            header_tid = label_tid = None
-            if win.standard_mode:
-                header_tid = get_or_create_text_type(STD_HEADER_TYPE, 5.0, True)
-                label_tid = get_or_create_text_type(STD_LABEL_TYPE, 4.0, False)
-            populate_grid(cells, image_data, header_tid, label_tid)
+            populate_grid(cells, image_data, chosen_header_tid, chosen_label_tid)
 
         t.Commit()
         # No success popup — finishes silently
