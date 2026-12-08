@@ -238,6 +238,11 @@ class DivideWindow(forms.WPFWindow):
         self.row_strips = []
         self.col_strips = []
 
+        # Image buffer (mm) and uniform-size lock (used by Link Images)
+        self.buffer_x_mm = 10.0
+        self.buffer_y_mm = 10.0
+        self.uniform_lock = False
+
         # Text types chosen for the Header (row 1) and Label (row 3) text
         self.header_type_id = None
         self.label_type_id = None
@@ -286,7 +291,29 @@ class DivideWindow(forms.WPFWindow):
             self.ColAdjustCheck.Checked += self.on_change
             self.ColAdjustCheck.Unchecked += self.on_change
 
+        # Lock <-> X/Y buffer are mutually exclusive
+        try:
+            self.UniformLockCheck.Checked += self.on_lock_changed
+            self.UniformLockCheck.Unchecked += self.on_lock_changed
+        except Exception:
+            pass
+        self.on_lock_changed(None, None)
+
         self.draw_preview()
+
+    def on_lock_changed(self, sender, args):
+        """Lock ON  -> X / Y buffer boxes disabled, the "Lock height buffer" box is enabled
+                       (image height = row height - 2*that buffer, width = height, centred).
+        Lock OFF -> X / Y buffer boxes enabled, the lock height buffer box is disabled."""
+        try:
+            locked = bool(self.UniformLockCheck.IsChecked)
+            for box in (self.BufferXBox, self.BufferYBox):
+                box.IsEnabled = not locked
+                box.Opacity = 0.45 if locked else 1.0
+            self.LockBufferBox.IsEnabled = locked
+            self.LockBufferBox.Opacity = 1.0 if locked else 0.45
+        except Exception:
+            pass
 
     def _build_text_type_ui(self):
         """Fill the two text-type dropdowns that live in ui.xaml
@@ -454,6 +481,63 @@ class DivideWindow(forms.WPFWindow):
                 )
                 self.result_ok = False
                 return False
+            # --- image buffer space (mm) + uniform lock ---
+            try:
+                locked = bool(self.UniformLockCheck.IsChecked)
+            except Exception:
+                locked = False
+            if locked:
+                # Lock ON: X/Y boxes ignored; only the typed HEIGHT buffer is used
+                try:
+                    by = float(str(self.LockBufferBox.Text).replace(",", ".").strip())
+                    if by < 0:
+                        raise ValueError("negative")
+                except AttributeError:
+                    by = LOCK_BUFFER_MM      # older ui.xaml without the box
+                except Exception:
+                    forms.alert("Lock height buffer must be a number in mm (0 or more).", warn_icon=True)
+                    self.result_ok = False
+                    return False
+                bx = by
+            else:
+                try:
+                    bx = float(str(self.BufferXBox.Text).replace(",", ".").strip())
+                    by = float(str(self.BufferYBox.Text).replace(",", ".").strip())
+                    if bx < 0 or by < 0:
+                        raise ValueError("negative")
+                except Exception:
+                    forms.alert("Buffer X and Y must be numbers in mm (0 or more).", warn_icon=True)
+                    self.result_ok = False
+                    return False
+            # every image cell must stay bigger than its two buffers
+            img_rows = [rs[i] for i in range(1, len(rs), 3)]
+            bx_chk = 0.0 if locked else bx      # lock never uses the X buffer
+            if 2.0 * mm_to_internal(bx_chk) >= min(cs) or 2.0 * mm_to_internal(by) >= min(img_rows):
+                forms.alert(
+                    "The buffer is too large: X buffer x 2 must be smaller than the narrowest column "
+                    "({:g} mm) and Y buffer x 2 smaller than the shortest image row ({:g} mm)."
+                    .format(round(to_display(min(cs), DB.UnitTypeId.Millimeters), 2),
+                            round(to_display(min(img_rows), DB.UnitTypeId.Millimeters), 2)),
+                    warn_icon=True
+                )
+                self.result_ok = False
+                return False
+            if locked:
+                side = min(img_rows) - 2.0 * mm_to_internal(by)
+                if side > min(cs):
+                    keep_going = forms.alert(
+                        "With Lock ON the image width equals its height ({:g} mm), but the narrowest "
+                        "column is only {:g} mm, so the images will go over the column lines.\n\n"
+                        "Continue anyway?".format(
+                            round(to_display(side, DB.UnitTypeId.Millimeters), 1),
+                            round(to_display(min(cs), DB.UnitTypeId.Millimeters), 1)),
+                        yes=True, no=True, warn_icon=True)
+                    if not keep_going:
+                        self.result_ok = False
+                        return False
+            self.buffer_x_mm = bx
+            self.buffer_y_mm = by
+            self.uniform_lock = locked
             self.max_capacity = (len(rs) // 3) * len(cs)
             self.header_type_id = self._combo_type_id(self.HeaderTypeCombo)
             self.label_type_id = self._combo_type_id(self.LabelTypeCombo)
@@ -841,6 +925,10 @@ def get_default_text_type_id():
 
 DEFAULT_TYPE_LABEL = "(Default text type)"
 
+# Lock option: DEFAULT height-wise buffer (mm) from the top and bottom lines
+# (the user can type another value in the dialog when Lock is ticked)
+LOCK_BUFFER_MM = 10.0
+
 
 def get_type_name(el):
     """Robust element-type name (plain .Name can fail in IronPython)."""
@@ -961,11 +1049,18 @@ def _recenter_image(img_inst, cx, cy):
         pass
 
 
-def place_image(cell, filepath):
+def place_image(cell, filepath, buffer_x_mm=10.0, buffer_y_mm=10.0, uniform_size=None):
+    """buffer_x_mm = gap to the cell's left AND right lines,
+    buffer_y_mm = gap to its top AND bottom lines.
+    uniform_size = (w, h) in internal units (Lock: w == h, from the 10 mm height
+    buffer) -> every image gets exactly that size, centred in its cell, instead of
+    filling its cell minus the buffers."""
     img_type = find_or_create_image_type(filepath)
-    buffer = mm_to_internal(10.0)
-    target_w = max(cell['w'] - 2.0 * buffer, 0.01)
-    target_h = max(cell['h'] - 2.0 * buffer, 0.01)
+    if uniform_size:
+        target_w, target_h = uniform_size
+    else:
+        target_w = max(cell['w'] - 2.0 * mm_to_internal(buffer_x_mm), 0.01)
+        target_h = max(cell['h'] - 2.0 * mm_to_internal(buffer_y_mm), 0.01)
     cx, cy, cz = cell['cx'], cell['cy'], cell['z']
 
     place_opts = DB.ImagePlacementOptions(XYZ(cx, cy, cz), DB.BoxPlacement.Center)
@@ -1015,9 +1110,22 @@ def place_image(cell, filepath):
     return img_inst
 
 
-def populate_grid(cells, image_data, header_type_id=None, label_type_id=None):
+def populate_grid(cells, image_data, header_type_id=None, label_type_id=None,
+                  buffer_x_mm=10.0, buffer_y_mm=10.0, uniform_lock=False):
     num_cols = len(cells[0])
     num_blocks = len(cells) // 3
+
+    # Lock: height-wise buffer only (typed value, default 10 mm, from the top and bottom lines). Height =
+    # image row height - 2*buffer; width = that SAME value (square) - the column width
+    # and any X buffer are NOT considered. One identical size for every image (taken
+    # from the shortest image row), centred in each cell.
+    uniform_size = None
+    if uniform_lock:
+        by = mm_to_internal(buffer_y_mm)
+        side = min(c['h'] for r in range(1, len(cells), 3) for c in cells[r]) - 2.0 * by
+        side = max(side, 0.01)
+        uniform_size = (side, side)
+
     idx = 0
     last_cat = None
     placed = 0
@@ -1033,7 +1141,7 @@ def populate_grid(cells, image_data, header_type_id=None, label_type_id=None):
                     header_txt = item.get('header') or clean_header_name(item['category'])
                     place_text(cells[r_head][c], header_txt, True, header_type_id)
                     last_cat = item['category']
-                place_image(cells[r_img][c], item['path'])
+                place_image(cells[r_img][c], item['path'], buffer_x_mm, buffer_y_mm, uniform_size)
                 place_text(cells[r_lbl][c], item['label'], False, label_type_id)
                 placed += 1
             except Exception as ex:
@@ -1159,7 +1267,8 @@ def main():
 
         if win.link_images and image_data:
             cells = get_grid_cells_from_edges(x_edges, y_edges, z)
-            populate_grid(cells, image_data, chosen_header_tid, chosen_label_tid)
+            populate_grid(cells, image_data, chosen_header_tid, chosen_label_tid,
+                          win.buffer_x_mm, win.buffer_y_mm, win.uniform_lock)
 
         t.Commit()
         # No success popup — finishes silently
