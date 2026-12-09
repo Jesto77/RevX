@@ -3,6 +3,7 @@
 
 Pick a linked landscape RVT visible on the current sheet / plan view,
 then choose WHICH Toposolid types (families) to convert, and the script will:
+  0. If the link has several levels, ask which level(s) to use.
   1. Collect the Toposolids of the chosen types in that linked file.
   2. Detect and SKIP parent/host Toposolids that have sub-divisions
      (only leaf Toposolids become filled regions).
@@ -33,6 +34,7 @@ from System.Collections.Generic import List
 
 from Autodesk.Revit.DB import (
     BoundingBoxXYZ,
+    BuiltInParameter,
     CurveLoop,
     ElementClassFilter,
     ElementId,
@@ -678,6 +680,78 @@ class GlobalDedup(object):
 
 
 # =====================================================================
+#  LINK LEVEL PICKER
+#  A link can hold Toposolids on several levels. Pick which level(s)
+#  to convert so only those end up in the current floor plan.
+# =====================================================================
+
+def _topo_level(topo, link_doc):
+    """Return the Level element a Toposolid is hosted on (or None)."""
+    lid = None
+    try:
+        lid = topo.LevelId
+    except Exception:
+        pass
+    if lid is None or lid == ElementId.InvalidElementId:
+        try:
+            p = topo.get_Parameter(BuiltInParameter.LEVEL_PARAM)
+            if p is not None:
+                lid = p.AsElementId()
+        except Exception:
+            pass
+    if lid is None or lid == ElementId.InvalidElementId:
+        return None
+    return link_doc.GetElement(lid)
+
+
+def pick_levels(toposolids, link_doc):
+    """Ask which link level(s) to convert; return (toposolids, level names).
+    If the link only has one level, no dialog is shown."""
+    groups = {}   # level id (int, or -1 = none) -> [level, [topos]]
+    for topo in toposolids:
+        lvl = _topo_level(topo, link_doc)
+        key = _eid(lvl.Id) if lvl is not None else -1
+        groups.setdefault(key, [lvl, []])[1].append(topo)
+
+    if len(groups) <= 1:
+        return toposolids, []
+
+    def _elev(item):
+        lvl = item[1][0]
+        return lvl.Elevation if lvl is not None else -1e9
+
+    labels = {}
+    ordered = []
+    for key, (lvl, topos) in sorted(groups.items(), key=_elev):
+        n = len(topos)
+        if lvl is not None:
+            label = "{}   (elev {:.0f} mm)   -   {} element{}".format(
+                _element_name(lvl), lvl.Elevation * 304.8,
+                n, "" if n == 1 else "s")
+        else:
+            label = "<No level>   -   {} element{}".format(
+                n, "" if n == 1 else "s")
+        labels[label] = key
+        ordered.append(label)
+
+    chosen_labels = forms.SelectFromList.show(
+        ordered,
+        title="Select Level(s) of the link to convert",
+        button_name="Use selected levels",
+        multiselect=True,
+    )
+    if not chosen_labels:
+        script.exit()
+
+    chosen, names = [], []
+    for l in chosen_labels:
+        lvl, topos = groups[labels[l]]
+        chosen.extend(topos)
+        names.append(_element_name(lvl) if lvl is not None else "<No level>")
+    return chosen, names
+
+
+# =====================================================================
 #  TOPOSOLID TYPE PICKER
 # =====================================================================
 
@@ -771,6 +845,12 @@ if not toposolids:
         exitscript=True,
     )
 log("**Toposolids found:** {}".format(len(toposolids)))
+
+# 3b -- choose which level(s) of the link to use
+toposolids, chosen_levels = pick_levels(toposolids, link_doc)
+if chosen_levels:
+    log("**Levels used:** {}".format(", ".join(chosen_levels)))
+    log("**Toposolids on those levels:** {}".format(len(toposolids)))
 
 host_ids = set()      # automatic host skipping removed - you choose the types
 

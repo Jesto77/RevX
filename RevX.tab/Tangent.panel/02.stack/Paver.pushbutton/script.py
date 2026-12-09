@@ -3,6 +3,7 @@
 
 Workflow
   1. Pick the linked model.
+  1b. If the link has several levels, pick which level(s) to use.
   2. Tick the Floor / Toposolid TYPES you want (everything in the link is
      listed - you decide).
   3. For every element of the ticked types a Filled Region is created in the
@@ -30,6 +31,7 @@ from System.Collections.Generic import List
 from Autodesk.Revit.DB import (
     Arc,
     BuiltInCategory,
+    BuiltInParameter,
     Color,
     CurveLoop,
     ElementClassFilter,
@@ -224,6 +226,83 @@ def pick_types(items, link_doc):
     if not chosen:
         script.exit()
     return dict((labels[l], groups[labels[l]]) for l in chosen)
+
+
+# =====================================================================
+#  LINK LEVEL PICKER
+#  A link can hold Floors / Toposolids on several levels. Pick which
+#  level(s) to use so only those end up in the current floor plan.
+# =====================================================================
+
+def _el_level(el, link_doc):
+    """Return the Level element a Floor / Toposolid is hosted on (or None)."""
+    lid = None
+    try:
+        lid = el.LevelId
+    except Exception:
+        pass
+    if lid is None or lid == ElementId.InvalidElementId:
+        for bip in (BuiltInParameter.LEVEL_PARAM,
+                    BuiltInParameter.SCHEDULE_LEVEL_PARAM):
+            try:
+                p = el.get_Parameter(bip)
+                if p is not None:
+                    lid = p.AsElementId()
+                    if lid is not None and lid != ElementId.InvalidElementId:
+                        break
+            except Exception:
+                pass
+    if lid is None or lid == ElementId.InvalidElementId:
+        return None
+    return link_doc.GetElement(lid)
+
+
+def pick_levels(items, link_doc):
+    """Ask which link level(s) to use; return (items, level names).
+    items = list of (category, element). If the link only has one level,
+    no dialog is shown."""
+    groups = {}   # level id (int, or -1 = none) -> [level, [items]]
+    for cat, el in items:
+        lvl = _el_level(el, link_doc)
+        key = _eid(lvl.Id) if lvl is not None else -1
+        groups.setdefault(key, [lvl, []])[1].append((cat, el))
+
+    if len(groups) <= 1:
+        return items, []
+
+    def _elev(item):
+        lvl = item[1][0]
+        return lvl.Elevation if lvl is not None else -1e9
+
+    labels = {}
+    ordered = []
+    for key, (lvl, its) in sorted(groups.items(), key=_elev):
+        n = len(its)
+        if lvl is not None:
+            label = "{}   (elev {:.0f} mm)   -   {} element{}".format(
+                _element_name(lvl), lvl.Elevation * 304.8,
+                n, "" if n == 1 else "s")
+        else:
+            label = "<No level>   -   {} element{}".format(
+                n, "" if n == 1 else "s")
+        labels[label] = key
+        ordered.append(label)
+
+    chosen_labels = forms.SelectFromList.show(
+        ordered,
+        title="Select Level(s) of the link to use",
+        button_name="Use selected levels",
+        multiselect=True,
+    )
+    if not chosen_labels:
+        script.exit()
+
+    chosen, names = [], []
+    for l in chosen_labels:
+        lvl, its = groups[labels[l]]
+        chosen.extend(its)
+        names.append(_element_name(lvl) if lvl is not None else "<No level>")
+    return chosen, names
 
 
 # =====================================================================
@@ -784,6 +863,12 @@ items = collect_elements(link_doc)
 if not items:
     forms.alert("No Floors or Toposolids found in '{}'."
                 .format(link_doc.Title), exitscript=True)
+
+# choose which level(s) of the link to use
+items, chosen_levels = pick_levels(items, link_doc)
+if chosen_levels:
+    log("**Levels used:** {}".format(", ".join(chosen_levels)))
+    log("**Elements on those levels:** {}".format(len(items)))
 
 selected = pick_types(items, link_doc)
 log("**Types chosen:** {}".format(len(selected)))
