@@ -1,4 +1,4 @@
-title: "Planting Quantity"
+title: "Planting Quantity\n(Overall Plan)"
 author: "Jesto Joy"
 tooltip: |
   Copies the area of every PLANTING Filled Region into Planting Area, calculates Planting Quantity per region, and fills PQ so the schedule quantity always matches the displayed area x density.

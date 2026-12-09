@@ -1,0 +1,23 @@
+title: "Planting Quantity\n(Part Plans)"
+author: "Jesto Joy"
+tooltip: |
+  Calculates Planting Area, Planting Quantity and PQ for the PLANTING Filled Regions in the floor plans you select, with PQ combined across all selected plans.
+
+  How to Use:
+  • Fill in the Planting Density type parameter on the PLANTING filled region types (manual).
+  • Click "Planting Quantity (Selected Plans)".
+  • Tick one or more floor plans from the list (only plans that contain PLANTING filled regions are shown) and click Calculate.
+  • The tool uses the Filled Regions in those plans whose type Comments value is PLANTING.
+  • Planting Area: each TAGGED region's own Area is copied into its Planting Area parameter.
+  • Planting Quantity: Planting Area x Planting Density, rounded to a whole number, for each tagged region.
+  • PQ: for each filled region type, the total TAGGED Planting Area across ALL selected plans is rounded, multiplied by Planting Density and written to PQ on every region of that type in those plans.
+  • Untagged regions get Planting Area and Planting Quantity set to 0, but still receive PQ.
+  • Regions in plans you did not select are not touched.
+  • A report table lists every type with the plans included, its area, density and PQ.
+  • Run it again after any area, density or tag change.
+
+  Requirements:
+  • Filled Region types with the Type Comments value PLANTING.
+  • Instance parameters: "Planting Area", "Planting Quantity" and "PQ".
+  • Type parameter: "Planting Density" (types without a density are skipped for Planting Quantity and PQ).
+  • Filled regions must be tagged in their view to be counted.
