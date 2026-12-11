@@ -1,4 +1,4 @@
-title: "Planting Quantity\n(Part Plans)"
+title: "Planting Quantity\n(Single Sheet)"
 author: "Jesto Joy"
 tooltip: |
   Calculates Planting Area, Planting Quantity and PQ for the PLANTING Filled Regions in the floor plans you select, with PQ combined across all selected plans.
