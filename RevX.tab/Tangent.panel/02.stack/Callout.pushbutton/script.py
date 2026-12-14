@@ -12,6 +12,7 @@ __author__ = "Jesto Joy"
 __doc__ = "Link, sync, and manage placed Generic Annotation callout tags."
 
 import os
+import re
 import clr
 
 clr.AddReference('RevitAPI')
@@ -375,7 +376,19 @@ def build_view_sheet_map(document):
     return mapping
 
 
+def trim_view_name_at_hyphen(name):
+    """Keep only text before a separator hyphen (e.g. 'paving type 01 - plan' -> 'paving type 01')."""
+    if not name:
+        return ""
+    parts = re.split(r'\s+-\s*|\s*-\s+', name, 1)
+    if len(parts) > 1:
+        trimmed = parts[0].strip()
+        return trimmed if trimmed else name.strip()
+    return name.strip()
+
+
 def get_view_display_data(view, sheet_map, prefer_title=False,
+                          trim_hyphen=True,
                           unplaced_sheet=DEFAULT_UNPLACED_SHEET,
                           unplaced_detail=DEFAULT_UNPLACED_DETAIL):
     v_key = eid_val(view.Id)
@@ -410,6 +423,8 @@ def get_view_display_data(view, sheet_map, prefer_title=False,
     title_on_sheet = (title_p.AsString() or "").strip() if title_p else ""
     view_name = get_elem_name(view)
     chosen_name = title_on_sheet if (prefer_title and title_on_sheet) else view_name
+    if trim_hyphen:
+        chosen_name = trim_view_name_at_hyphen(chosen_name)
 
     return {
         "sheet_no": sheet_text,
@@ -510,11 +525,13 @@ def set_element_red_override(document, inst, enable_red):
 # =============================================================================
 
 def apply_view_data_to_instance(inst, target_view, sheet_map, prefer_title=False,
+                                trim_hyphen=True,
                                 unplaced_sheet=DEFAULT_UNPLACED_SHEET,
                                 unplaced_detail=DEFAULT_UNPLACED_DETAIL):
     data = get_view_display_data(
         target_view, sheet_map,
         prefer_title=prefer_title,
+        trim_hyphen=trim_hyphen,
         unplaced_sheet=unplaced_sheet,
         unplaced_detail=unplaced_detail,
     )
@@ -544,7 +561,7 @@ def collect_callout_instances(document, include_unlinked=False):
     return results
 
 
-def sync_all_callouts(document, use_transaction=True, update_red_overrides=True):
+def sync_all_callouts(document, use_transaction=True, update_red_overrides=True, trim_hyphen=True):
     items = collect_callout_instances(document, include_unlinked=True)
     linked_items = [(inst, ld) for inst, ld in items if ld is not None]
     unlinked_items = [inst for inst, ld in items if ld is None]
@@ -578,6 +595,7 @@ def sync_all_callouts(document, use_transaction=True, update_red_overrides=True)
                 target_view,
                 sheet_map,
                 prefer_title=link_data["prefer_title"],
+                trim_hyphen=trim_hyphen,
                 unplaced_sheet=link_data["unplaced_sheet"],
                 unplaced_detail=link_data["unplaced_detail"],
             )
@@ -609,10 +627,11 @@ def sync_all_callouts(document, use_transaction=True, update_red_overrides=True)
     return summary
 
 
-def check_instance_sync_status(inst, target_view, link_data, sheet_map):
+def check_instance_sync_status(inst, target_view, link_data, sheet_map, trim_hyphen=True):
     info = get_view_display_data(
         target_view, sheet_map,
         prefer_title=link_data["prefer_title"],
+        trim_hyphen=trim_hyphen,
         unplaced_sheet=link_data["unplaced_sheet"],
         unplaced_detail=link_data["unplaced_detail"],
     )
@@ -631,7 +650,7 @@ def check_instance_sync_status(inst, target_view, link_data, sheet_map):
     return in_sync, info, (cur_det, cur_sht, cur_vname, cur_desc1)
 
 
-def highlight_mismatches_only(document):
+def highlight_mismatches_only(document, trim_hyphen=True):
     items = collect_callout_instances(document, include_unlinked=True)
     sheet_map = build_view_sheet_map(document)
     counts = {"synced": 0, "mismatch": 0, "missing": 0, "unlinked": 0, "issues": []}
@@ -654,7 +673,7 @@ def highlight_mismatches_only(document):
                 counts["issues"].append(("Missing View", tag_sheet, placed_in, eid_val(inst.Id)))
                 continue
 
-            in_sync, _, _ = check_instance_sync_status(inst, target_view, link_data, sheet_map)
+            in_sync, _, _ = check_instance_sync_status(inst, target_view, link_data, sheet_map, trim_hyphen=trim_hyphen)
             if in_sync:
                 counts["synced"] += 1
                 set_element_red_override(document, inst, False)
@@ -672,7 +691,7 @@ def highlight_mismatches_only(document):
 
 
 class LinkedInspectorItem(object):
-    def __init__(self, document, inst, link_data, sheet_map):
+    def __init__(self, document, inst, link_data, sheet_map, trim_hyphen=True):
         self.ElementId = inst.Id
         self.ElementIdText = str(eid_val(inst.Id))
         self.OwnerViewId = inst.OwnerViewId
@@ -697,7 +716,7 @@ class LinkedInspectorItem(object):
             self.LinkedViewName = "(Deleted View)"
             self.LatestText = "-"
         else:
-            in_sync, info, _ = check_instance_sync_status(inst, target_view, link_data, sheet_map)
+            in_sync, info, _ = check_instance_sync_status(inst, target_view, link_data, sheet_map, trim_hyphen=trim_hyphen)
             self.LinkedViewName = info["view_name"]
             self.LatestText = "{} / {} / {}".format(info["detail_no"], info["sheet_no"], info["view_name"])
             if in_sync:
@@ -723,6 +742,7 @@ class GenericAnnotationSelectionFilter(ISelectionFilter):
 def link_element_ids_to_view(document, elem_ids, cfg):
     target_view = cfg["target_view"]
     prefer_title = cfg["prefer_title"]
+    trim_hyphen = cfg.get("trim_hyphen", True)
     update_red = cfg["red_override"]
 
     sheet_map = build_view_sheet_map(document)
@@ -736,7 +756,7 @@ def link_element_ids_to_view(document, elem_ids, cfg):
             if not is_generic_annotation_instance(el):
                 continue
             save_link_entity(el, target_view, prefer_title=prefer_title)
-            apply_view_data_to_instance(el, target_view, sheet_map, prefer_title=prefer_title)
+            apply_view_data_to_instance(el, target_view, sheet_map, prefer_title=prefer_title, trim_hyphen=trim_hyphen)
             if update_red:
                 set_element_red_override(document, el, False)
             linked_count += 1
@@ -843,10 +863,11 @@ class SmartCalloutWindow(forms.WPFWindow):
                 break
         self.cmbViewTypeFilter.SelectedIndex = vtf_idx
 
-        # Restore form fields (On Sheet Only presets to True)
+        # Restore form fields (On Sheet Only & Trim Hyphen preset to True)
         self.txtSearch.Text = self._state.get("search", "")
         self.chkOnlyPlaced.IsChecked = bool(self._state.get("only_placed", True))
         self.chkRedOverride.IsChecked = bool(self._state.get("red_override", True))
+        self.chkTrimHyphen.IsChecked = bool(self._state.get("trim_hyphen", True))
         self.chkPreferTitleOnSheet.IsChecked = bool(self._state.get("prefer_title", False))
         self.chkShowUnlinked.IsChecked = bool(self._state.get("show_unlinked", True))
         if self._state.get("status"):
@@ -857,6 +878,8 @@ class SmartCalloutWindow(forms.WPFWindow):
         self.cmbViewTypeFilter.SelectionChanged += self._on_filter_changed
         self.chkOnlyPlaced.Click += self._on_filter_changed
         self.chkShowUnlinked.Click += self._on_show_unlinked_changed
+        self.chkTrimHyphen.Click += self._on_show_unlinked_changed
+        self.chkPreferTitleOnSheet.Click += self._on_show_unlinked_changed
 
         self.btnPickAndLink.Click += self._on_pick_and_link
         self.btnLinkSelected.Click += self._on_link_selected
@@ -876,6 +899,7 @@ class SmartCalloutWindow(forms.WPFWindow):
             "search": self.txtSearch.Text or "",
             "only_placed": bool(self.chkOnlyPlaced.IsChecked),
             "red_override": bool(self.chkRedOverride.IsChecked),
+            "trim_hyphen": bool(self.chkTrimHyphen.IsChecked),
             "prefer_title": bool(self.chkPreferTitleOnSheet.IsChecked),
             "show_unlinked": bool(self.chkShowUnlinked.IsChecked),
             "selected_view_uid": vli.UniqueId if vli else self._state.get("selected_view_uid", ""),
@@ -924,8 +948,9 @@ class SmartCalloutWindow(forms.WPFWindow):
     def _refresh_inspector_ui(self):
         self._sheet_map = build_view_sheet_map(doc)
         show_unlinked = bool(self.chkShowUnlinked.IsChecked)
+        trim_hyphen = bool(self.chkTrimHyphen.IsChecked)
         items = collect_callout_instances(doc, include_unlinked=show_unlinked)
-        rows = [LinkedInspectorItem(doc, inst, ld, self._sheet_map) for inst, ld in items]
+        rows = [LinkedInspectorItem(doc, inst, ld, self._sheet_map, trim_hyphen=trim_hyphen) for inst, ld in items]
         order = {"Missing View": 0, "Out of Date": 1, "Unlinked": 2, "Synced": 3}
         rows.sort(key=lambda r: (order.get(r.Status, 9), r.TagSheet, r.PlacedIn))
 
@@ -952,6 +977,7 @@ class SmartCalloutWindow(forms.WPFWindow):
         return {
             "target_view": vli.View,
             "red_override": bool(self.chkRedOverride.IsChecked),
+            "trim_hyphen": bool(self.chkTrimHyphen.IsChecked),
             "prefer_title": bool(self.chkPreferTitleOnSheet.IsChecked),
         }
 
@@ -1000,7 +1026,8 @@ class SmartCalloutWindow(forms.WPFWindow):
 
     def _on_sync_all(self, sender, args):
         update_red = bool(self.chkRedOverride.IsChecked)
-        summary = sync_all_callouts(doc, use_transaction=True, update_red_overrides=update_red)
+        trim_hyphen = bool(self.chkTrimHyphen.IsChecked)
+        summary = sync_all_callouts(doc, use_transaction=True, update_red_overrides=update_red, trim_hyphen=trim_hyphen)
         self._sheet_map = build_view_sheet_map(doc)
         self._all_views = collect_linkable_views(doc, self._sheet_map)
         self._apply_view_filter()
@@ -1024,7 +1051,8 @@ class SmartCalloutWindow(forms.WPFWindow):
             forms.alert("\n".join(lines), title="Missing Target Views")
 
     def _on_highlight_mismatches(self, sender, args):
-        counts = highlight_mismatches_only(doc)
+        trim_hyphen = bool(self.chkTrimHyphen.IsChecked)
+        counts = highlight_mismatches_only(doc, trim_hyphen=trim_hyphen)
         self._refresh_inspector_ui()
         msg = "Checked tags: {} synced, {} out of date, {} missing view, {} unlinked (non-synced colored RED).".format(
             counts["synced"], counts["mismatch"], counts["missing"], counts["unlinked"]

@@ -192,6 +192,7 @@
 
                     <TextBlock Text="SYNC &amp; MISMATCH HIGHLIGHT OPTIONS" FontWeight="Bold" FontSize="11" Foreground="#FF475569" Margin="0,0,0,8"/>
                     <CheckBox x:Name="chkRedOverride" Content="Highlight mismatched / missing tags in RED in Revit" IsChecked="True" Margin="0,0,0,8"/>
+                    <CheckBox x:Name="chkTrimHyphen" Content="Keep only text before ' - ' in View Name &amp; Description 1" IsChecked="True" Margin="0,0,0,8"/>
                     <CheckBox x:Name="chkPreferTitleOnSheet" Content="Use 'Title on Sheet' when filled (copies to Description 1 too)" IsChecked="False"/>
                 </StackPanel>
             </Border>
