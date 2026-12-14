@@ -1,0 +1,7 @@
+title: "Callout"
+author: "Jesto Joy"
+tooltip: |
+  Link and auto-sync placed Generic Annotation callout tags with target views across all views and sheets.
+
+  - Normal Click: Open Smart Callout Manager (Pick/Link placed tags, Sync All, Highlight Mismatches in Red, Go to Tag).
+  - Shift + Click: Instantly Sync/Update all linked callouts across the entire project in one click.
