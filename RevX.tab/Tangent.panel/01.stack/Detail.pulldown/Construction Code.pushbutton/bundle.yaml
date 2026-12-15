@@ -1,0 +1,7 @@
+title: Construction Codes
+author: Jesto Joy
+tooltip: >-
+  Reads the 3-digit code (001-099) from the type name of every Detail Item
+  and Filled Region type, then fills / overwrites its Type Mark and
+  Description from the master construction codes Excel list.
+  Shift-click to pick a different Excel file.
