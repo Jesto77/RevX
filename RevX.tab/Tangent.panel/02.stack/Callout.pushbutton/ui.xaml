@@ -190,10 +190,9 @@
 
                     <Separator Background="#FFE2E8F0" Margin="0,0,0,12"/>
 
-                    <TextBlock Text="SYNC &amp; MISMATCH HIGHLIGHT OPTIONS" FontWeight="Bold" FontSize="11" Foreground="#FF475569" Margin="0,0,0,8"/>
-                    <CheckBox x:Name="chkRedOverride" Content="Highlight mismatched / missing tags in RED in Revit" IsChecked="True" Margin="0,0,0,8"/>
-                    <CheckBox x:Name="chkTrimHyphen" Content="Keep only text before ' - ' in View Name &amp; Description 1" IsChecked="True" Margin="0,0,0,8"/>
-                    <CheckBox x:Name="chkPreferTitleOnSheet" Content="Use 'Title on Sheet' when filled (copies to Description 1 too)" IsChecked="False"/>
+                    <TextBlock Text="WORKING IN A CENTRAL MODEL" FontWeight="Bold" FontSize="11" Foreground="#FF475569" Margin="0,0,0,6"/>
+                    <TextBlock TextWrapping="Wrap" FontSize="11" Foreground="#FF64748B"
+                               Text="Links made by colleagues only appear here after you Synchronize with Central (Reload Latest). Tags a colleague is editing, or that changed in Central, are skipped and listed - nothing is overwritten."/>
                 </StackPanel>
             </Border>
         </Grid>
@@ -216,28 +215,25 @@
                         <CheckBox x:Name="chkShowUnlinked" Content="Show Unlinked Callout Tags" IsChecked="True" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal">
-                        <Button x:Name="btnHighlightMismatches" Content="Highlight Mismatches (Red)"
-                                Background="#FFDC2626" BorderBrush="#FFB91C1C" Foreground="#FFFFFFFF"
-                                FontWeight="SemiBold" Padding="10,4" Margin="0,0,6,0"
-                                ToolTip="Applies RED graphic override in Revit views to any mismatched, missing-view, or unlinked tags."/>
                         <Button x:Name="btnSelectInRevit" Content="Select / Open View" Padding="10,4" Margin="0,0,6,0"
                                 ToolTip="Selects the tag if it is in the active view, or opens the view/sheet where it is placed and selects it."/>
                         <Button x:Name="btnRefreshList" Content="Refresh &amp; Sync All"
                                 Background="#FF16A34A" BorderBrush="#FF15803D" Foreground="#FFFFFFFF"
                                 FontWeight="SemiBold" Padding="10,4"
-                                ToolTip="Syncs all linked callout tags (Detail No., Sheet No., View Name, Description 1), updates Red overrides, and refreshes this table."/>
+                                ToolTip="Syncs all linked callout tags (Detail No., Sheet No., View Name, Description 1) and refreshes this table."/>
                     </StackPanel>
                 </Grid>
 
                 <ListView Grid.Row="1" x:Name="lvLinked" SelectionMode="Single" ItemContainerStyle="{StaticResource InspectorRowStyle}">
                     <ListView.View>
                         <GridView>
-                            <GridViewColumn Header="Status" Width="105" DisplayMemberBinding="{Binding Status}"/>
+                            <GridViewColumn Header="Status" Width="125" DisplayMemberBinding="{Binding Status}"/>
                             <GridViewColumn Header="Tag Sheet" Width="125" DisplayMemberBinding="{Binding TagSheet}"/>
                             <GridViewColumn Header="Placed In (View)" Width="205" DisplayMemberBinding="{Binding PlacedIn}"/>
                             <GridViewColumn Header="Linked View" Width="210" DisplayMemberBinding="{Binding LinkedViewName}"/>
                             <GridViewColumn Header="Current (Det / Sht / Name)" Width="215" DisplayMemberBinding="{Binding CurrentText}"/>
                             <GridViewColumn Header="Latest (Det / Sht / Name)" Width="215" DisplayMemberBinding="{Binding LatestText}"/>
+                            <GridViewColumn Header="Editing By" Width="110" DisplayMemberBinding="{Binding EditingBy}"/>
                             <GridViewColumn Header="ID" Width="75" DisplayMemberBinding="{Binding ElementIdText}"/>
                         </GridView>
                     </ListView.View>

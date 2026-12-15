@@ -2,7 +2,7 @@
 """Smart Callout - Link, sync, and manage placed Generic Annotation callouts.
 
 Works in Revit 2022 - 2026 (GA views, Drafting views, Sections, and directly on Sheets).
-- Normal Click: Open Smart Callout Manager (Pick/Link placed tags, Sync All, Highlight Mismatches, Open View).
+- Normal Click: Open Smart Callout Manager (Pick/Link placed tags, Sync All, Open View).
 - Shift + Click: Instantly sync all linked callouts across the entire project.
 """
 from __future__ import unicode_literals
@@ -38,9 +38,8 @@ from Autodesk.Revit.DB import (
     Viewport,
     Transaction,
     StorageType,
-    OverrideGraphicSettings,
+    WorksharingUtils,
 )
-from Autodesk.Revit.DB import Color as RevitColor
 from Autodesk.Revit.DB.ExtensibleStorage import (
     Schema,
     SchemaBuilder,
@@ -66,6 +65,7 @@ SHEET_PARAM_CANDIDATES = ("Sheet No.", "Sheet Number", "Sheet No", "SHEET NO.")
 VIEW_NAME_PARAM_CANDIDATES = ("View Name", "Title on Sheet", "VIEW NAME")
 DESC1_PARAM_CANDIDATES = ("Description 1", "DESCRIPTION 1")
 
+TRIM_HYPHEN = True      # keep only text before " - " in View Name / Description 1
 DEFAULT_UNPLACED_SHEET = "---"
 DEFAULT_UNPLACED_DETAIL = "--"
 
@@ -498,26 +498,36 @@ def collect_linkable_views(document, sheet_map):
 
 
 # =============================================================================
-# GRAPHIC OVERRIDES (RED MISMATCH HIGHLIGHT)
+# WORKSHARING (CENTRAL MODEL) SAFETY
 # =============================================================================
 
-def set_element_red_override(document, inst, enable_red):
-    """Apply or clear RED projection line override on inst in its OwnerView.
-    Note: Revit does not support SetElementOverrides on ViewSheet.
-    """
-    owner_view = document.GetElement(inst.OwnerViewId)
-    if owner_view is None or isinstance(owner_view, ViewSheet):
-        return False
+def central_block_reason(document, elem):
+    """None if this element can be edited right now, otherwise a short reason.
+    Covers: changed/deleted in Central since your last sync, or being edited by someone else."""
     try:
-        if enable_red:
-            ogs = OverrideGraphicSettings()
-            ogs.SetProjectionLineColor(RevitColor(255, 0, 0))
-            owner_view.SetElementOverrides(inst.Id, ogs)
-        else:
-            owner_view.SetElementOverrides(inst.Id, OverrideGraphicSettings())
-        return True
+        if not document.IsWorkshared:
+            return None
+        eid = elem.Id
+        upd = str(WorksharingUtils.GetModelUpdatesStatus(document, eid))
+        if "UpdatedInCentral" in upd or "DeletedInCentral" in upd:
+            return "changed in Central - Reload Latest first"
+        if "OwnedByOtherUser" in str(WorksharingUtils.GetCheckoutStatus(document, eid)):
+            who = ""
+            try:
+                who = WorksharingUtils.GetWorksharingTooltipInfo(document, eid).Owner
+            except Exception:
+                pass
+            return "being edited by {}".format(who or "another user")
     except Exception:
-        return False
+        return None
+    return None
+
+
+def blocked_lines(blocked, limit=12):
+    lines = ["  - ID {}: {}".format(b[0], b[1]) for b in blocked[:limit]]
+    if len(blocked) > limit:
+        lines.append("  ...and {} more.".format(len(blocked) - limit))
+    return lines
 
 
 # =============================================================================
@@ -561,7 +571,7 @@ def collect_callout_instances(document, include_unlinked=False):
     return results
 
 
-def sync_all_callouts(document, use_transaction=True, update_red_overrides=True, trim_hyphen=True):
+def sync_all_callouts(document, use_transaction=True, trim_hyphen=TRIM_HYPHEN):
     items = collect_callout_instances(document, include_unlinked=True)
     linked_items = [(inst, ld) for inst, ld in items if ld is not None]
     unlinked_items = [inst for inst, ld in items if ld is None]
@@ -573,6 +583,7 @@ def sync_all_callouts(document, use_transaction=True, update_red_overrides=True,
         "missing": 0,
         "unlinked": len(unlinked_items),
         "missing_details": [],
+        "blocked": [],          # (element id, reason) - changed in Central / owned by another user
     }
     if not items:
         return summary
@@ -582,34 +593,43 @@ def sync_all_callouts(document, use_transaction=True, update_red_overrides=True,
     def _run():
         for inst, link_data in linked_items:
             target_view = resolve_target_view(document, link_data)
+            tag_sheet, placed_in, _ = get_owner_sheet_and_view_info(document, inst, sheet_map)
             if target_view is None:
                 summary["missing"] += 1
-                tag_sheet, placed_in, _ = get_owner_sheet_and_view_info(document, inst, sheet_map)
                 summary["missing_details"].append((eid_val(inst.Id), tag_sheet, placed_in))
-                if update_red_overrides:
-                    set_element_red_override(document, inst, True)
                 continue
 
-            changed, _ = apply_view_data_to_instance(
-                inst,
-                target_view,
-                sheet_map,
-                prefer_title=link_data["prefer_title"],
-                trim_hyphen=trim_hyphen,
-                unplaced_sheet=link_data["unplaced_sheet"],
-                unplaced_detail=link_data["unplaced_detail"],
-            )
-            if update_red_overrides:
-                set_element_red_override(document, inst, False)
+            in_sync, _, _ = check_instance_sync_status(
+                inst, target_view, link_data, sheet_map, trim_hyphen=trim_hyphen)
+            if in_sync:
+                summary["unchanged"] += 1       # nothing to write -> no need to borrow the element
+                continue
 
-            if changed:
-                summary["updated"] += 1
-            else:
-                summary["unchanged"] += 1
+            reason = central_block_reason(document, inst)
+            if reason:
+                summary["blocked"].append((
+                    eid_val(inst.Id),
+                    "{} | {} - {}".format(tag_sheet, placed_in, reason)))
+                continue
 
-        if update_red_overrides:
-            for inst in unlinked_items:
-                set_element_red_override(document, inst, True)
+            try:
+                changed, _ = apply_view_data_to_instance(
+                    inst,
+                    target_view,
+                    sheet_map,
+                    prefer_title=link_data["prefer_title"],
+                    trim_hyphen=trim_hyphen,
+                    unplaced_sheet=link_data["unplaced_sheet"],
+                    unplaced_detail=link_data["unplaced_detail"],
+                )
+                if changed:
+                    summary["updated"] += 1
+                else:
+                    summary["unchanged"] += 1
+            except Exception as ex:
+                summary["blocked"].append((
+                    eid_val(inst.Id),
+                    "{} | {} - {}".format(tag_sheet, placed_in, ex)))
 
     if use_transaction:
         t = Transaction(document, "Sync Linked Callouts")
@@ -650,48 +670,30 @@ def check_instance_sync_status(inst, target_view, link_data, sheet_map, trim_hyp
     return in_sync, info, (cur_det, cur_sht, cur_vname, cur_desc1)
 
 
-def highlight_mismatches_only(document, trim_hyphen=True):
-    items = collect_callout_instances(document, include_unlinked=True)
-    sheet_map = build_view_sheet_map(document)
-    counts = {"synced": 0, "mismatch": 0, "missing": 0, "unlinked": 0, "issues": []}
-
-    t = Transaction(document, "Highlight Mismatched Callouts in Red")
-    t.Start()
-    try:
-        for inst, link_data in items:
-            tag_sheet, placed_in, _ = get_owner_sheet_and_view_info(document, inst, sheet_map)
-            if link_data is None:
-                counts["unlinked"] += 1
-                set_element_red_override(document, inst, True)
-                counts["issues"].append(("Unlinked", tag_sheet, placed_in, eid_val(inst.Id)))
-                continue
-
-            target_view = resolve_target_view(document, link_data)
-            if target_view is None:
-                counts["missing"] += 1
-                set_element_red_override(document, inst, True)
-                counts["issues"].append(("Missing View", tag_sheet, placed_in, eid_val(inst.Id)))
-                continue
-
-            in_sync, _, _ = check_instance_sync_status(inst, target_view, link_data, sheet_map, trim_hyphen=trim_hyphen)
-            if in_sync:
-                counts["synced"] += 1
-                set_element_red_override(document, inst, False)
-            else:
-                counts["mismatch"] += 1
-                set_element_red_override(document, inst, True)
-                counts["issues"].append(("Out of Date", tag_sheet, placed_in, eid_val(inst.Id)))
-        t.Commit()
-    except Exception:
-        if t.HasStarted():
-            t.RollBack()
-        raise
-
-    return counts
-
-
 class LinkedInspectorItem(object):
     def __init__(self, document, inst, link_data, sheet_map, trim_hyphen=True):
+        self.EditingBy = "-"
+        central_changed = False
+        try:
+            if document.IsWorkshared:
+                upd = str(WorksharingUtils.GetModelUpdatesStatus(document, inst.Id))
+                central_changed = "UpdatedInCentral" in upd
+                if "OwnedByOtherUser" in str(WorksharingUtils.GetCheckoutStatus(document, inst.Id)):
+                    who = ""
+                    try:
+                        who = WorksharingUtils.GetWorksharingTooltipInfo(document, inst.Id).Owner
+                    except Exception:
+                        pass
+                    self.EditingBy = who or "Another user"
+        except Exception:
+            pass
+        self._build(document, inst, link_data, sheet_map, trim_hyphen)
+        if central_changed:
+            # a colleague changed this tag in Central (e.g. linked it) - you have not loaded it yet
+            self.Status = "Changed in Central"
+            self.AlertLevel = "Unlinked"
+
+    def _build(self, document, inst, link_data, sheet_map, trim_hyphen=True):
         self.ElementId = inst.Id
         self.ElementIdText = str(eid_val(inst.Id))
         self.OwnerViewId = inst.OwnerViewId
@@ -740,13 +742,15 @@ class GenericAnnotationSelectionFilter(ISelectionFilter):
 
 
 def link_element_ids_to_view(document, elem_ids, cfg):
+    """Returns (linked_count, blocked) - blocked = [(element id, reason)] for tags that
+    were skipped because they changed in Central or are being edited by someone else."""
     target_view = cfg["target_view"]
     prefer_title = cfg["prefer_title"]
-    trim_hyphen = cfg.get("trim_hyphen", True)
-    update_red = cfg["red_override"]
+    trim_hyphen = TRIM_HYPHEN
 
     sheet_map = build_view_sheet_map(document)
     linked_count = 0
+    blocked = []
 
     t = Transaction(document, "Link Callout Symbols to View")
     t.Start()
@@ -755,18 +759,23 @@ def link_element_ids_to_view(document, elem_ids, cfg):
             el = document.GetElement(eid)
             if not is_generic_annotation_instance(el):
                 continue
-            save_link_entity(el, target_view, prefer_title=prefer_title)
-            apply_view_data_to_instance(el, target_view, sheet_map, prefer_title=prefer_title, trim_hyphen=trim_hyphen)
-            if update_red:
-                set_element_red_override(document, el, False)
-            linked_count += 1
+            reason = central_block_reason(document, el)
+            if reason:
+                blocked.append((eid_val(eid), reason))
+                continue
+            try:
+                save_link_entity(el, target_view, prefer_title=prefer_title)
+                apply_view_data_to_instance(el, target_view, sheet_map, prefer_title=prefer_title, trim_hyphen=trim_hyphen)
+                linked_count += 1
+            except Exception as ex:
+                blocked.append((eid_val(eid), str(ex)))
         t.Commit()
     except Exception:
         if t.HasStarted():
             t.RollBack()
         raise
 
-    return linked_count
+    return linked_count, blocked
 
 
 def pick_and_link_tags_in_revit(document, ui_doc, cfg):
@@ -787,10 +796,14 @@ def pick_and_link_tags_in_revit(document, ui_doc, cfg):
         return False, "No tags picked."
 
     elem_ids = [r.ElementId for r in refs]
-    count = link_element_ids_to_view(document, elem_ids, cfg)
-    return True, "Linked & synced {} tag(s) -> '{}' (Detail/Sheet/View Name/Description 1 updated).".format(
+    count, blocked = link_element_ids_to_view(document, elem_ids, cfg)
+    msg = "Linked & synced {} tag(s) -> '{}' (Detail/Sheet/View Name/Description 1 updated).".format(
         count, get_elem_name(target_view)
     )
+    if blocked:
+        msg += "  SKIPPED {} tag(s) (changed in Central / edited by others) - see list: {}".format(
+            len(blocked), "; ".join("ID {}: {}".format(b[0], b[1]) for b in blocked[:5]))
+    return True, msg
 
 
 def select_or_open_tag_view(document, ui_doc, element_id, owner_view_id):
@@ -866,9 +879,6 @@ class SmartCalloutWindow(forms.WPFWindow):
         # Restore form fields (On Sheet Only & Trim Hyphen preset to True)
         self.txtSearch.Text = self._state.get("search", "")
         self.chkOnlyPlaced.IsChecked = bool(self._state.get("only_placed", True))
-        self.chkRedOverride.IsChecked = bool(self._state.get("red_override", True))
-        self.chkTrimHyphen.IsChecked = bool(self._state.get("trim_hyphen", True))
-        self.chkPreferTitleOnSheet.IsChecked = bool(self._state.get("prefer_title", False))
         self.chkShowUnlinked.IsChecked = bool(self._state.get("show_unlinked", True))
         if self._state.get("status"):
             self.txtStatusBar.Text = self._state["status"]
@@ -878,14 +888,11 @@ class SmartCalloutWindow(forms.WPFWindow):
         self.cmbViewTypeFilter.SelectionChanged += self._on_filter_changed
         self.chkOnlyPlaced.Click += self._on_filter_changed
         self.chkShowUnlinked.Click += self._on_show_unlinked_changed
-        self.chkTrimHyphen.Click += self._on_show_unlinked_changed
-        self.chkPreferTitleOnSheet.Click += self._on_show_unlinked_changed
 
         self.btnPickAndLink.Click += self._on_pick_and_link
         self.btnLinkSelected.Click += self._on_link_selected
         self.btnSyncAll.Click += self._on_sync_all
         self.btnRefreshList.Click += self._on_sync_all
-        self.btnHighlightMismatches.Click += self._on_highlight_mismatches
         self.btnSelectInRevit.Click += self._on_select_or_open_view
         self.lvLinked.SelectionChanged += self._on_linked_selection_changed
         self.lvLinked.MouseDoubleClick += self._on_select_or_open_view
@@ -898,9 +905,6 @@ class SmartCalloutWindow(forms.WPFWindow):
             "view_type_filter": self.cmbViewTypeFilter.SelectedItem or "All Views",
             "search": self.txtSearch.Text or "",
             "only_placed": bool(self.chkOnlyPlaced.IsChecked),
-            "red_override": bool(self.chkRedOverride.IsChecked),
-            "trim_hyphen": bool(self.chkTrimHyphen.IsChecked),
-            "prefer_title": bool(self.chkPreferTitleOnSheet.IsChecked),
             "show_unlinked": bool(self.chkShowUnlinked.IsChecked),
             "selected_view_uid": vli.UniqueId if vli else self._state.get("selected_view_uid", ""),
             "selected_linked_id": li.ElementIdText if li else self._state.get("selected_linked_id", ""),
@@ -948,19 +952,19 @@ class SmartCalloutWindow(forms.WPFWindow):
     def _refresh_inspector_ui(self):
         self._sheet_map = build_view_sheet_map(doc)
         show_unlinked = bool(self.chkShowUnlinked.IsChecked)
-        trim_hyphen = bool(self.chkTrimHyphen.IsChecked)
         items = collect_callout_instances(doc, include_unlinked=show_unlinked)
-        rows = [LinkedInspectorItem(doc, inst, ld, self._sheet_map, trim_hyphen=trim_hyphen) for inst, ld in items]
-        order = {"Missing View": 0, "Out of Date": 1, "Unlinked": 2, "Synced": 3}
+        rows = [LinkedInspectorItem(doc, inst, ld, self._sheet_map, trim_hyphen=TRIM_HYPHEN) for inst, ld in items]
+        order = {"Missing View": 0, "Changed in Central": 1, "Out of Date": 2, "Unlinked": 3, "Synced": 4}
         rows.sort(key=lambda r: (order.get(r.Status, 9), r.TagSheet, r.PlacedIn))
 
         outdated = sum(1 for r in rows if r.Status == "Out of Date")
         missing = sum(1 for r in rows if r.Status == "Missing View")
         unlinked = sum(1 for r in rows if r.Status == "Unlinked")
+        changed_c = sum(1 for r in rows if r.Status == "Changed in Central")
         self.lvLinked.ItemsSource = rows
         self.txtLinkedSummary.Text = (
-            "CALLOUT TAGS ({})  |  Out of Date: {}  |  Missing View: {}  |  Unlinked: {}"
-        ).format(len(rows), outdated, missing, unlinked)
+            "CALLOUT TAGS ({})  |  Out of Date: {}  |  Missing View: {}  |  Unlinked: {}  |  Changed in Central: {}"
+        ).format(len(rows), outdated, missing, unlinked, changed_c)
 
         prev_lid = self._state.get("selected_linked_id", "")
         if prev_lid and rows:
@@ -976,9 +980,7 @@ class SmartCalloutWindow(forms.WPFWindow):
             return None
         return {
             "target_view": vli.View,
-            "red_override": bool(self.chkRedOverride.IsChecked),
-            "trim_hyphen": bool(self.chkTrimHyphen.IsChecked),
-            "prefer_title": bool(self.chkPreferTitleOnSheet.IsChecked),
+            "prefer_title": False,
         }
 
     def _on_pick_and_link(self, sender, args):
@@ -1010,13 +1012,22 @@ class SmartCalloutWindow(forms.WPFWindow):
             return
 
         try:
-            linked_count = link_element_ids_to_view(doc, elem_ids, cfg)
+            linked_count, blocked = link_element_ids_to_view(doc, elem_ids, cfg)
         except Exception as ex:
             forms.alert("Error linking selected symbols:\n{}".format(ex), title="Smart Callout")
             return
 
+        if blocked:
+            forms.alert(
+                "{} tag(s) were NOT changed:\n\n{}\n\n"
+                "Synchronize with Central / Reload Latest, or ask the person editing them to "
+                "Synchronize and relinquish, then try again.".format(len(blocked), "\n".join(blocked_lines(blocked))),
+                title="Smart Callout - skipped tags")
+
         if linked_count == 0:
-            forms.alert("None of the selected elements were Generic Annotation symbols.", title="Smart Callout")
+            if not blocked:
+                forms.alert("None of the selected elements were Generic Annotation symbols.", title="Smart Callout")
+            self._refresh_inspector_ui()
             return
 
         self._refresh_inspector_ui()
@@ -1025,9 +1036,7 @@ class SmartCalloutWindow(forms.WPFWindow):
         )
 
     def _on_sync_all(self, sender, args):
-        update_red = bool(self.chkRedOverride.IsChecked)
-        trim_hyphen = bool(self.chkTrimHyphen.IsChecked)
-        summary = sync_all_callouts(doc, use_transaction=True, update_red_overrides=update_red, trim_hyphen=trim_hyphen)
+        summary = sync_all_callouts(doc, use_transaction=True, trim_hyphen=TRIM_HYPHEN)
         self._sheet_map = build_view_sheet_map(doc)
         self._all_views = collect_linkable_views(doc, self._sheet_map)
         self._apply_view_filter()
@@ -1037,34 +1046,28 @@ class SmartCalloutWindow(forms.WPFWindow):
             summary["updated"], summary["unchanged"]
         )
         if summary["missing"]:
-            msg += ", {} MISSING VIEW(S) highlighted in RED!".format(summary["missing"])
+            msg += ", {} MISSING VIEW(S)".format(summary["missing"])
+        if summary["blocked"]:
+            msg += ", {} SKIPPED (changed in Central / edited by others)".format(len(summary["blocked"]))
         if summary["unlinked"]:
             msg += ", {} unlinked tag(s)".format(summary["unlinked"])
         self.txtStatusBar.Text = msg
 
-        if summary["missing_details"]:
-            lines = ["Some linked callouts point to deleted/missing views (highlighted in RED):"]
-            for eid_int, tag_sheet, placed_in in summary["missing_details"][:15]:
-                lines.append("  • ID {} | Sheet: {} | {}".format(eid_int, tag_sheet, placed_in))
-            if len(summary["missing_details"]) > 15:
-                lines.append("  ...and {} more (see red rows in table).".format(len(summary["missing_details"]) - 15))
-            forms.alert("\n".join(lines), title="Missing Target Views")
+        if summary["blocked"]:
+            forms.alert(
+                "{} tag(s) could not be updated:\n\n{}\n\n"
+                "Synchronize with Central / Reload Latest, or ask the person editing them to "
+                "Synchronize and relinquish, then run Sync again.".format(
+                    len(summary["blocked"]), "\n".join(blocked_lines(summary["blocked"]))),
+                title="Smart Callout - skipped tags")
 
-    def _on_highlight_mismatches(self, sender, args):
-        trim_hyphen = bool(self.chkTrimHyphen.IsChecked)
-        counts = highlight_mismatches_only(doc, trim_hyphen=trim_hyphen)
-        self._refresh_inspector_ui()
-        msg = "Checked tags: {} synced, {} out of date, {} missing view, {} unlinked (non-synced colored RED).".format(
-            counts["synced"], counts["mismatch"], counts["missing"], counts["unlinked"]
-        )
-        self.txtStatusBar.Text = msg
-        if counts["issues"]:
-            lines = ["Mismatched / Missing / Unlinked Callout Tags (highlighted RED):"]
-            for status, tag_sheet, placed_in, eid_int in counts["issues"][:15]:
-                lines.append("  • [{}] Sheet: {} | {} (ID {})".format(status, tag_sheet, placed_in, eid_int))
-            if len(counts["issues"]) > 15:
-                lines.append("  ...and {} more (see table).".format(len(counts["issues"]) - 15))
-            forms.alert("\n".join(lines), title="Callout Mismatch Check")
+        if summary["missing_details"]:
+            lines = ["Some linked callouts point to deleted/missing views:"]
+            for eid_int, tag_sheet, placed_in in summary["missing_details"][:15]:
+                lines.append("  - ID {} | Sheet: {} | {}".format(eid_int, tag_sheet, placed_in))
+            if len(summary["missing_details"]) > 15:
+                lines.append("  ...and {} more (see table).".format(len(summary["missing_details"]) - 15))
+            forms.alert("\n".join(lines), title="Missing Target Views")
 
     def _on_linked_selection_changed(self, sender, args):
         item = self.lvLinked.SelectedItem
@@ -1128,7 +1131,7 @@ def main():
 
     # Shift+Click: instant 1-click Sync All across entire project
     if globals().get("__shiftclick__", False):
-        summary = sync_all_callouts(doc, use_transaction=True, update_red_overrides=True)
+        summary = sync_all_callouts(doc, use_transaction=True)
         if summary["total"] == 0 and summary["unlinked"] == 0:
             forms.alert("No Smart Callout symbols found in this project yet.", title="Smart Callout Sync")
         else:
@@ -1139,9 +1142,13 @@ def main():
             if summary["unlinked"]:
                 msg += "  Unlinked Callout Tags : {}\n".format(summary["unlinked"])
             if summary["missing"]:
-                msg += "\n  Missing Target View (highlighted RED): {}\n".format(summary["missing"])
+                msg += "\n  Missing Target View: {}\n".format(summary["missing"])
                 for eid_int, tag_sheet, placed_in in summary["missing_details"][:10]:
                     msg += "    - ID {} | Sheet: {} | {}\n".format(eid_int, tag_sheet, placed_in)
+            if summary["blocked"]:
+                msg += "\n  SKIPPED (changed in Central / edited by others): {}\n".format(len(summary["blocked"]))
+                msg += "\n".join(blocked_lines(summary["blocked"], 8)) + "\n"
+                msg += "  -> Synchronize with Central, then run Sync again.\n"
             forms.alert(msg, title="Smart Callout Sync")
         return
 
