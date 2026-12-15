@@ -1,8 +1,8 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Smart Callout - View Link &amp; Sync Manager"
-        Height="700" Width="1160"
-        MinHeight="580" MinWidth="960"
+        Title="Smart Callout - Sync Manager"
+        Height="620" Width="1180"
+        MinHeight="420" MinWidth="900"
         WindowStartupLocation="CenterScreen"
         Background="#FFF3F5F8"
         ResizeMode="CanResize">
@@ -103,7 +103,6 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
-            <RowDefinition Height="245"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -118,87 +117,12 @@
                     <TextBlock Text="SMART CALLOUT MANAGER" FontSize="15" FontWeight="Bold" Foreground="#FF1D4ED8"/>
                     <TextBlock x:Name="txtActiveViewInfo" Text="Active View: -" FontSize="12" Foreground="#FF64748B" Margin="0,2,0,0"/>
                 </StackPanel>
-                <TextBlock Grid.Column="1" Text="Shift + Click ribbon button for instant Sync All" FontSize="11" Foreground="#FF64748B" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="1" Text="Click the ribbon button (no Shift) to link one tag at a time" FontSize="11" Foreground="#FF64748B" VerticalAlignment="Center"/>
             </Grid>
         </Border>
 
-        <!-- MAIN SPLIT: LEFT = TARGET VIEWS, RIGHT = LINK & SYNC -->
-        <Grid Grid.Row="1" Margin="0,0,0,10">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="1.45*"/>
-                <ColumnDefinition Width="10"/>
-                <ColumnDefinition Width="1*"/>
-            </Grid.ColumnDefinitions>
-
-            <!-- LEFT: TARGET VIEW PICKER -->
-            <Border Grid.Column="0" Background="#FFFFFFFF" BorderBrush="#FFD8DEE8" BorderThickness="1" CornerRadius="5" Padding="12">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-
-                    <TextBlock Grid.Row="0" Text="1. SELECT TARGET VIEW TO LINK" FontWeight="Bold" Foreground="#FF334155" Margin="0,0,0,8"/>
-
-                    <Grid Grid.Row="1" Margin="0,0,0,8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="8"/>
-                            <ColumnDefinition Width="155"/>
-                            <ColumnDefinition Width="10"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox Grid.Column="0" x:Name="txtSearch" ToolTip="Search by View Name, Sheet No., or Detail No."/>
-                        <ComboBox Grid.Column="2" x:Name="cmbViewTypeFilter"/>
-                        <CheckBox Grid.Column="4" x:Name="chkOnlyPlaced" Content="On Sheet Only" IsChecked="True" VerticalAlignment="Center"/>
-                    </Grid>
-
-                    <ListView Grid.Row="2" x:Name="lvViews" SelectionMode="Single" ItemContainerStyle="{StaticResource DefaultRowStyle}">
-                        <ListView.View>
-                            <GridView>
-                                <GridViewColumn Header="View Type" Width="105" DisplayMemberBinding="{Binding ViewTypeLabel}"/>
-                                <GridViewColumn Header="View Name" Width="285" DisplayMemberBinding="{Binding ViewName}"/>
-                                <GridViewColumn Header="Sheet" Width="75" DisplayMemberBinding="{Binding SheetNo}"/>
-                                <GridViewColumn Header="Detail" Width="60" DisplayMemberBinding="{Binding DetailNo}"/>
-                                <GridViewColumn Header="Title on Sheet" Width="170" DisplayMemberBinding="{Binding TitleOnSheet}"/>
-                            </GridView>
-                        </ListView.View>
-                    </ListView>
-                </Grid>
-            </Border>
-
-            <!-- RIGHT: LINK & SYNC ACTIONS -->
-            <Border Grid.Column="2" Background="#FFFFFFFF" BorderBrush="#FFD8DEE8" BorderThickness="1" CornerRadius="5" Padding="14">
-                <StackPanel>
-                    <TextBlock Text="2. LINK PLACED TAGS &amp; SYNC" FontWeight="Bold" Foreground="#FF334155" Margin="0,0,0,4"/>
-                    <TextBlock x:Name="txtSelectionBanner" Text="Pre-selected in Revit: 0 tag(s)" FontSize="11" Foreground="#FF2563EB" Margin="0,0,0,12" TextWrapping="Wrap"/>
-
-                    <Button x:Name="btnPickAndLink" Content="Pick Placed Tag(s) in Revit &amp; Link to View"
-                            Background="#FF2563EB" BorderBrush="#FF1D4ED8" Foreground="#FFFFFFFF"
-                            FontWeight="SemiBold" Padding="12,10" Margin="0,0,0,8"
-                            ToolTip="Click placed callout tag(s) in the active view/sheet to link them to the selected Target View."/>
-
-                    <Button x:Name="btnLinkSelected" Content="Link Selected Tag(s) (Revit Selection or Bottom List)"
-                            Background="#FFF1F5F9" BorderBrush="#FFCBD5E1" Foreground="#FF1E293B"
-                            Padding="10,9" Margin="0,0,0,8"
-                            ToolTip="Links currently selected Revit tag(s) OR the selected row in the bottom list to the chosen Target View."/>
-
-                    <Button x:Name="btnSyncAll" Content="Sync / Update ALL Linked Callouts in Project"
-                            Background="#FF16A34A" BorderBrush="#FF15803D" Foreground="#FFFFFFFF"
-                            FontWeight="SemiBold" Padding="12,10" Margin="0,0,0,14"/>
-
-                    <Separator Background="#FFE2E8F0" Margin="0,0,0,12"/>
-
-                    <TextBlock Text="WORKING IN A CENTRAL MODEL" FontWeight="Bold" FontSize="11" Foreground="#FF475569" Margin="0,0,0,6"/>
-                    <TextBlock TextWrapping="Wrap" FontSize="11" Foreground="#FF64748B"
-                               Text="Links made by colleagues only appear here after you Synchronize with Central (Reload Latest). Tags a colleague is editing, or that changed in Central, are skipped and listed - nothing is overwritten."/>
-                </StackPanel>
-            </Border>
-        </Grid>
-
-        <!-- BOTTOM: CALLOUT TAGS INSPECTOR -->
-        <Border Grid.Row="2" Background="#FFFFFFFF" BorderBrush="#FFD8DEE8" BorderThickness="1" CornerRadius="5" Padding="10" Margin="0,0,0,10">
+        <!-- CALLOUT TAGS INSPECTOR (sheet-number order) -->
+        <Border Grid.Row="1" Background="#FFFFFFFF" BorderBrush="#FFD8DEE8" BorderThickness="1" CornerRadius="5" Padding="10" Margin="0,0,0,10">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -211,7 +135,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock x:Name="txtLinkedSummary" Text="CALLOUT TAGS IN PROJECT (0)" FontWeight="Bold" Foreground="#FF334155" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                        <TextBlock x:Name="txtLinkedSummary" Text="CALLOUT TAGS (0)" FontWeight="Bold" Foreground="#FF334155" VerticalAlignment="Center" Margin="0,0,14,0"/>
                         <CheckBox x:Name="chkShowUnlinked" Content="Show Unlinked Callout Tags" IsChecked="True" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal">
@@ -220,15 +144,15 @@
                         <Button x:Name="btnRefreshList" Content="Refresh &amp; Sync All"
                                 Background="#FF16A34A" BorderBrush="#FF15803D" Foreground="#FFFFFFFF"
                                 FontWeight="SemiBold" Padding="10,4"
-                                ToolTip="Syncs all linked callout tags (Detail No., Sheet No., View Name, Description 1) and refreshes this table."/>
+                                ToolTip="Syncs all linked callout tags (Detail No., Sheet No., View Name, Description 1) and refreshes this table. Tags changed in Central or edited by others are skipped and listed."/>
                     </StackPanel>
                 </Grid>
 
                 <ListView Grid.Row="1" x:Name="lvLinked" SelectionMode="Single" ItemContainerStyle="{StaticResource InspectorRowStyle}">
                     <ListView.View>
                         <GridView>
-                            <GridViewColumn Header="Status" Width="125" DisplayMemberBinding="{Binding Status}"/>
                             <GridViewColumn Header="Tag Sheet" Width="125" DisplayMemberBinding="{Binding TagSheet}"/>
+                            <GridViewColumn Header="Status" Width="125" DisplayMemberBinding="{Binding Status}"/>
                             <GridViewColumn Header="Placed In (View)" Width="205" DisplayMemberBinding="{Binding PlacedIn}"/>
                             <GridViewColumn Header="Linked View" Width="210" DisplayMemberBinding="{Binding LinkedViewName}"/>
                             <GridViewColumn Header="Current (Det / Sht / Name)" Width="215" DisplayMemberBinding="{Binding CurrentText}"/>
@@ -242,12 +166,12 @@
         </Border>
 
         <!-- FOOTER -->
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="2">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock x:Name="txtStatusBar" Grid.Column="0" Text="Ready. Click a row in active view to select it, or double-click / click 'Select / Open View' to jump to its view." Foreground="#FF475569" VerticalAlignment="Center"/>
+            <TextBlock x:Name="txtStatusBar" Grid.Column="0" Text="Ready. Tags are listed in sheet-number order. Links made by colleagues appear after you Synchronize with Central." Foreground="#FF475569" VerticalAlignment="Center" TextWrapping="Wrap"/>
             <Button Grid.Column="1" x:Name="btnClose" Content="Close" Width="90"/>
         </Grid>
     </Grid>

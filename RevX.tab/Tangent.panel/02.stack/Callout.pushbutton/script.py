@@ -2,14 +2,17 @@
 """Smart Callout - Link, sync, and manage placed Generic Annotation callouts.
 
 Works in Revit 2022 - 2026 (GA views, Drafting views, Sections, and directly on Sheets).
-- Normal Click: Open Smart Callout Manager (Pick/Link placed tags, Sync All, Open View).
-- Shift + Click: Instantly sync all linked callouts across the entire project.
+- Normal Click: pick ONE callout tag at a time -> a searchable list of views placed on sheets
+  (alphabetical) opens -> choose one and the tag is linked & filled. ESC ends picking.
+- Shift + Click: Smart Callout Manager - list of all callout tags (in sheet-number order),
+  who is editing them, and Refresh & Sync All.
 """
 from __future__ import unicode_literals
 
 __title__ = "Callout"
 __author__ = "Jesto Joy"
-__doc__ = "Link, sync, and manage placed Generic Annotation callout tags."
+__doc__ = ("Click = pick one callout tag, then choose its view from a searchable list. "
+           "Shift+Click = manager: all callout tags in sheet order, Refresh & Sync All.")
 
 import os
 import re
@@ -23,6 +26,7 @@ clr.AddReference('WindowsBase')
 
 import System
 from System import Guid, String, Int32, Int64
+from System.Windows.Input import Key
 
 from Autodesk.Revit.DB import (
     FilteredElementCollector,
@@ -467,6 +471,33 @@ def get_owner_sheet_and_view_info(document, inst, sheet_map):
     return "-", "-", None
 
 
+def natural_key(text):
+    """Sort key that orders sheet numbers like a human: A-101 < A-102 < A-1001, 100000 < 100001."""
+    out = []
+    for part in re.split(r'(\d+)', text or ""):
+        if not part:
+            continue
+        if part.isdigit():
+            out.append((0, int(part), ""))
+        else:
+            out.append((1, 0, part.lower()))
+    return out
+
+
+def owner_sheet_number(document, inst, sheet_map):
+    """Sheet number the tag appears on (its own sheet, or the first sheet its view is placed on)."""
+    owner_view = document.GetElement(inst.OwnerViewId)
+    if isinstance(owner_view, ViewSheet):
+        return owner_view.SheetNumber or ""
+    if isinstance(owner_view, View):
+        for s_no, _, _ in sheet_map.get(eid_val(owner_view.Id), []):
+            if s_no:
+                return s_no
+        sp = owner_view.get_Parameter(BuiltInParameter.VIEWPORT_SHEET_NUMBER)
+        return ((sp.AsString() or "").strip() if sp else "")
+    return ""
+
+
 class ViewListItem(object):
     def __init__(self, view, sheet_map):
         self.View = view
@@ -688,6 +719,9 @@ class LinkedInspectorItem(object):
         except Exception:
             pass
         self._build(document, inst, link_data, sheet_map, trim_hyphen)
+        self.SheetNo = owner_sheet_number(document, inst, sheet_map)
+        self.SortKey = (0 if self.SheetNo else 1, natural_key(self.SheetNo),
+                        (self.PlacedIn or "").lower(), eid_val(inst.Id))
         if central_changed:
             # a colleague changed this tag in Central (e.g. linked it) - you have not loaded it yet
             self.Status = "Changed in Central"
@@ -778,34 +812,6 @@ def link_element_ids_to_view(document, elem_ids, cfg):
     return linked_count, blocked
 
 
-def pick_and_link_tags_in_revit(document, ui_doc, cfg):
-    target_view = cfg["target_view"]
-    sel_filter = GenericAnnotationSelectionFilter()
-    try:
-        refs = ui_doc.Selection.PickObjects(
-            ObjectType.Element,
-            sel_filter,
-            "Click placed callout tag(s) to link -> '{}' (Click Finish on Options Bar or ESC to cancel)".format(
-                get_elem_name(target_view)
-            ),
-        )
-    except OperationCanceledException:
-        return False, "Tag picking cancelled."
-
-    if not refs:
-        return False, "No tags picked."
-
-    elem_ids = [r.ElementId for r in refs]
-    count, blocked = link_element_ids_to_view(document, elem_ids, cfg)
-    msg = "Linked & synced {} tag(s) -> '{}' (Detail/Sheet/View Name/Description 1 updated).".format(
-        count, get_elem_name(target_view)
-    )
-    if blocked:
-        msg += "  SKIPPED {} tag(s) (changed in Central / edited by others) - see list: {}".format(
-            len(blocked), "; ".join("ID {}: {}".format(b[0], b[1]) for b in blocked[:5]))
-    return True, msg
-
-
 def select_or_open_tag_view(document, ui_doc, element_id, owner_view_id):
     """If owner_view_id is not active, open that view; then select the tag (without zooming)."""
     try:
@@ -821,7 +827,84 @@ def select_or_open_tag_view(document, ui_doc, element_id, owner_view_id):
 
 
 # =============================================================================
-# WPF WINDOW
+# VIEW PICKER DIALOG (opens after you click ONE tag)
+# =============================================================================
+
+class ViewPickerWindow(forms.WPFWindow):
+    def __init__(self, xaml_path, items, info_text, current_uid=""):
+        forms.WPFWindow.__init__(self, xaml_path)
+        self._all = items
+        self._current_uid = current_uid
+        self.selected_view = None
+        self.txtInfo.Text = info_text
+
+        self.txtSearch.TextChanged += self._on_search
+        self.txtSearch.KeyDown += self._on_search_key
+        self.lvViews.KeyDown += self._on_list_key
+        self.lvViews.MouseDoubleClick += self._on_ok
+        self.btnOk.Click += self._on_ok
+        self.btnCancel.Click += self._on_cancel
+        self.Loaded += self._on_loaded
+        self._apply_filter(preselect_uid=current_uid)
+
+    def _on_loaded(self, sender, args):
+        self.txtSearch.Focus()
+
+    def _apply_filter(self, preselect_uid=""):
+        tokens = (self.txtSearch.Text or "").lower().split()
+        out = []
+        for it in self._all:
+            hay = "{} {} {} {} {}".format(
+                it.ViewName, it.ViewTypeLabel, it.SheetNo, it.DetailNo, it.TitleOnSheet).lower()
+            if all(t in hay for t in tokens):
+                out.append(it)
+        self.lvViews.ItemsSource = out
+        self.txtCount.Text = "{} view(s) placed on sheets".format(len(out))
+        if preselect_uid:
+            for it in out:
+                if it.UniqueId == preselect_uid:
+                    self.lvViews.SelectedItem = it
+                    self.lvViews.ScrollIntoView(it)
+                    break
+
+    def _on_search(self, sender, args):
+        self._apply_filter()
+
+    def _on_search_key(self, sender, args):
+        if args.Key == Key.Down and self.lvViews.Items.Count > 0:
+            self.lvViews.Focus()
+            if self.lvViews.SelectedItem is None:
+                self.lvViews.SelectedIndex = 0
+            args.Handled = True
+        elif args.Key == Key.Enter:
+            if self.lvViews.SelectedItem is None and self.lvViews.Items.Count > 0:
+                self.lvViews.SelectedIndex = 0
+            self._on_ok(sender, args)
+            args.Handled = True
+        elif args.Key == Key.Escape:
+            self.Close()
+
+    def _on_list_key(self, sender, args):
+        if args.Key == Key.Enter:
+            self._on_ok(sender, args)
+            args.Handled = True
+        elif args.Key == Key.Escape:
+            self.Close()
+
+    def _on_ok(self, sender, args):
+        item = self.lvViews.SelectedItem
+        if item is None:
+            return
+        self.selected_view = item.View
+        self.Close()
+
+    def _on_cancel(self, sender, args):
+        self.selected_view = None
+        self.Close()
+
+
+# =============================================================================
+# MANAGER WINDOW (Shift + Click)
 # =============================================================================
 
 class SmartCalloutWindow(forms.WPFWindow):
@@ -830,68 +913,20 @@ class SmartCalloutWindow(forms.WPFWindow):
         self.pending_action = None
         self.action_config = None
         self._state = state or {}
-
-        self._sheet_map = build_view_sheet_map(doc)
-        self._all_views = collect_linkable_views(doc, self._sheet_map)
-
         self._init_controls()
         self._wire_events()
-        self._apply_view_filter()
         self._refresh_inspector_ui()
-
-    def _get_preselected_generic_ids(self):
-        ids = []
-        for eid in uidoc.Selection.GetElementIds():
-            el = doc.GetElement(eid)
-            if is_generic_annotation_instance(el):
-                ids.append(eid)
-        return ids
-
-    def _update_selection_banner(self):
-        pre_sel = self._get_preselected_generic_ids()
-        self.txtSelectionBanner.Text = (
-            "Pre-selected in Revit: {} Generic Annotation tag(s) ready to link".format(len(pre_sel))
-            if pre_sel else
-            "Tip: Select tag(s) below or click 'Pick Placed Tag(s)' to link without re-drawing"
-        )
 
     def _init_controls(self):
         av = doc.ActiveView
         av_type = "Sheet" if isinstance(av, ViewSheet) else VIEW_TYPE_LABELS.get(av.ViewType, str(av.ViewType))
         self.txtActiveViewInfo.Text = "Active View: [{}] {}".format(av_type, get_elem_name(av) if av else "-")
-
-        self._update_selection_banner()
-
-        # View type filter
-        type_labels = sorted(set(v.ViewTypeLabel for v in self._all_views))
-        self.cmbViewTypeFilter.Items.Clear()
-        self.cmbViewTypeFilter.Items.Add("All Views")
-        for tl in type_labels:
-            self.cmbViewTypeFilter.Items.Add(tl)
-        saved_vtf = self._state.get("view_type_filter", "All Views")
-        vtf_idx = 0
-        for i in range(self.cmbViewTypeFilter.Items.Count):
-            if self.cmbViewTypeFilter.Items[i] == saved_vtf:
-                vtf_idx = i
-                break
-        self.cmbViewTypeFilter.SelectedIndex = vtf_idx
-
-        # Restore form fields (On Sheet Only & Trim Hyphen preset to True)
-        self.txtSearch.Text = self._state.get("search", "")
-        self.chkOnlyPlaced.IsChecked = bool(self._state.get("only_placed", True))
         self.chkShowUnlinked.IsChecked = bool(self._state.get("show_unlinked", True))
         if self._state.get("status"):
             self.txtStatusBar.Text = self._state["status"]
 
     def _wire_events(self):
-        self.txtSearch.TextChanged += self._on_filter_changed
-        self.cmbViewTypeFilter.SelectionChanged += self._on_filter_changed
-        self.chkOnlyPlaced.Click += self._on_filter_changed
         self.chkShowUnlinked.Click += self._on_show_unlinked_changed
-
-        self.btnPickAndLink.Click += self._on_pick_and_link
-        self.btnLinkSelected.Click += self._on_link_selected
-        self.btnSyncAll.Click += self._on_sync_all
         self.btnRefreshList.Click += self._on_sync_all
         self.btnSelectInRevit.Click += self._on_select_or_open_view
         self.lvLinked.SelectionChanged += self._on_linked_selection_changed
@@ -899,63 +934,22 @@ class SmartCalloutWindow(forms.WPFWindow):
         self.btnClose.Click += self._on_close
 
     def _save_state(self):
-        vli = self.lvViews.SelectedItem
         li = self.lvLinked.SelectedItem
         return {
-            "view_type_filter": self.cmbViewTypeFilter.SelectedItem or "All Views",
-            "search": self.txtSearch.Text or "",
-            "only_placed": bool(self.chkOnlyPlaced.IsChecked),
             "show_unlinked": bool(self.chkShowUnlinked.IsChecked),
-            "selected_view_uid": vli.UniqueId if vli else self._state.get("selected_view_uid", ""),
             "selected_linked_id": li.ElementIdText if li else self._state.get("selected_linked_id", ""),
             "status": self.txtStatusBar.Text or "",
         }
 
-    def _on_filter_changed(self, sender, args):
-        self._apply_view_filter()
-
     def _on_show_unlinked_changed(self, sender, args):
         self._refresh_inspector_ui()
 
-    def _apply_view_filter(self):
-        q = (self.txtSearch.Text or "").strip().lower()
-        vtype = self.cmbViewTypeFilter.SelectedItem or "All Views"
-        only_placed = bool(self.chkOnlyPlaced.IsChecked)
-        prev_uid = self._state.get("selected_view_uid", "")
-        if self.lvViews.SelectedItem is not None:
-            prev_uid = self.lvViews.SelectedItem.UniqueId
-
-        filtered = []
-        for item in self._all_views:
-            if only_placed and not item.IsPlaced:
-                continue
-            if vtype != "All Views" and item.ViewTypeLabel != vtype:
-                continue
-            if q:
-                hay = "{} {} {} {} {}".format(
-                    item.ViewTypeLabel, item.ViewName, item.SheetNo, item.DetailNo, item.TitleOnSheet
-                ).lower()
-                if q not in hay:
-                    continue
-            filtered.append(item)
-
-        self.lvViews.ItemsSource = filtered
-        if filtered:
-            sel_item = filtered[0]
-            if prev_uid:
-                for it in filtered:
-                    if it.UniqueId == prev_uid:
-                        sel_item = it
-                        break
-            self.lvViews.SelectedItem = sel_item
-
     def _refresh_inspector_ui(self):
-        self._sheet_map = build_view_sheet_map(doc)
+        sheet_map = build_view_sheet_map(doc)
         show_unlinked = bool(self.chkShowUnlinked.IsChecked)
         items = collect_callout_instances(doc, include_unlinked=show_unlinked)
-        rows = [LinkedInspectorItem(doc, inst, ld, self._sheet_map, trim_hyphen=TRIM_HYPHEN) for inst, ld in items]
-        order = {"Missing View": 0, "Changed in Central": 1, "Out of Date": 2, "Unlinked": 3, "Synced": 4}
-        rows.sort(key=lambda r: (order.get(r.Status, 9), r.TagSheet, r.PlacedIn))
+        rows = [LinkedInspectorItem(doc, inst, ld, sheet_map, trim_hyphen=TRIM_HYPHEN) for inst, ld in items]
+        rows.sort(key=lambda r: r.SortKey)            # sheet-number order (A-101, A-102, ... A-1001)
 
         outdated = sum(1 for r in rows if r.Status == "Out of Date")
         missing = sum(1 for r in rows if r.Status == "Missing View")
@@ -973,78 +967,11 @@ class SmartCalloutWindow(forms.WPFWindow):
                     self.lvLinked.SelectedItem = r
                     break
 
-    def _gather_config(self):
-        vli = self.lvViews.SelectedItem
-        if vli is None:
-            forms.alert("Please select a Target View from the left list.", title="Smart Callout")
-            return None
-        return {
-            "target_view": vli.View,
-            "prefer_title": False,
-        }
-
-    def _on_pick_and_link(self, sender, args):
-        cfg = self._gather_config()
-        if cfg is None:
-            return
-        self.action_config = cfg
-        self.pending_action = "pick_and_link"
-        self._state = self._save_state()
-        self.Close()
-
-    def _on_link_selected(self, sender, args):
-        cfg = self._gather_config()
-        if cfg is None:
-            return
-
-        elem_ids = self._get_preselected_generic_ids()
-        if not elem_ids and self.lvLinked.SelectedItem is not None:
-            elem_ids = [self.lvLinked.SelectedItem.ElementId]
-
-        if not elem_ids:
-            forms.alert(
-                "No callout tag selected.\n\nEither:\n"
-                "1. Click 'Pick Placed Tag(s) in Revit & Link to View' to pick tags directly,\n"
-                "2. Select a tag row in the bottom table, or\n"
-                "3. Pre-select tag(s) in Revit before opening Smart Callout.",
-                title="Smart Callout",
-            )
-            return
-
-        try:
-            linked_count, blocked = link_element_ids_to_view(doc, elem_ids, cfg)
-        except Exception as ex:
-            forms.alert("Error linking selected symbols:\n{}".format(ex), title="Smart Callout")
-            return
-
-        if blocked:
-            forms.alert(
-                "{} tag(s) were NOT changed:\n\n{}\n\n"
-                "Synchronize with Central / Reload Latest, or ask the person editing them to "
-                "Synchronize and relinquish, then try again.".format(len(blocked), "\n".join(blocked_lines(blocked))),
-                title="Smart Callout - skipped tags")
-
-        if linked_count == 0:
-            if not blocked:
-                forms.alert("None of the selected elements were Generic Annotation symbols.", title="Smart Callout")
-            self._refresh_inspector_ui()
-            return
-
-        self._refresh_inspector_ui()
-        self.txtStatusBar.Text = "Linked & updated {} tag(s) -> '{}' (Detail/Sheet/View Name/Description 1).".format(
-            linked_count, get_elem_name(cfg["target_view"])
-        )
-
     def _on_sync_all(self, sender, args):
         summary = sync_all_callouts(doc, use_transaction=True, trim_hyphen=TRIM_HYPHEN)
-        self._sheet_map = build_view_sheet_map(doc)
-        self._all_views = collect_linkable_views(doc, self._sheet_map)
-        self._apply_view_filter()
         self._refresh_inspector_ui()
 
-        msg = "Synced: {} updated, {} already up-to-date".format(
-            summary["updated"], summary["unchanged"]
-        )
+        msg = "Synced: {} updated, {} already up-to-date".format(summary["updated"], summary["unchanged"])
         if summary["missing"]:
             msg += ", {} MISSING VIEW(S)".format(summary["missing"])
         if summary["blocked"]:
@@ -1078,13 +1005,12 @@ class SmartCalloutWindow(forms.WPFWindow):
             try:
                 ids = System.Collections.Generic.List[ElementId]([item.ElementId])
                 uidoc.Selection.SetElementIds(ids)
-                self._update_selection_banner()
                 self.txtStatusBar.Text = "Highlighted tag {} in current view.".format(item.ElementIdText)
             except Exception as ex:
                 self.txtStatusBar.Text = "Could not select tag: {}".format(ex)
         else:
             self.txtStatusBar.Text = (
-                "Tag {} is in '{}' (Sheet: {}) — double-click or click 'Select / Open View' to open that view."
+                "Tag {} is in '{}' (Sheet: {}) - double-click or click 'Select / Open View' to open that view."
             ).format(item.ElementIdText, item.PlacedIn, item.TagSheet)
 
     def _on_select_or_open_view(self, sender, args):
@@ -1096,7 +1022,6 @@ class SmartCalloutWindow(forms.WPFWindow):
             try:
                 ids = System.Collections.Generic.List[ElementId]([item.ElementId])
                 uidoc.Selection.SetElementIds(ids)
-                self._update_selection_banner()
                 self.txtStatusBar.Text = "Selected & highlighted tag {} in current view.".format(item.ElementIdText)
             except Exception as ex:
                 self.txtStatusBar.Text = "Could not select tag: {}".format(ex)
@@ -1121,50 +1046,17 @@ class SmartCalloutWindow(forms.WPFWindow):
 
 
 # =============================================================================
-# ENTRY POINT
+# WORKFLOWS
 # =============================================================================
 
-def main():
-    if doc.IsFamilyDocument:
-        forms.alert("Please run Smart Callout inside a Revit Project (.rvt), not a Family file.", title="Smart Callout")
-        return
-
-    # Shift+Click: instant 1-click Sync All across entire project
-    if globals().get("__shiftclick__", False):
-        summary = sync_all_callouts(doc, use_transaction=True)
-        if summary["total"] == 0 and summary["unlinked"] == 0:
-            forms.alert("No Smart Callout symbols found in this project yet.", title="Smart Callout Sync")
-        else:
-            msg = "Smart Callout Sync Complete:\n\n"
-            msg += "  Total Linked Callouts : {}\n".format(summary["total"])
-            msg += "  Updated               : {}\n".format(summary["updated"])
-            msg += "  Already Up-to-Date    : {}\n".format(summary["unchanged"])
-            if summary["unlinked"]:
-                msg += "  Unlinked Callout Tags : {}\n".format(summary["unlinked"])
-            if summary["missing"]:
-                msg += "\n  Missing Target View: {}\n".format(summary["missing"])
-                for eid_int, tag_sheet, placed_in in summary["missing_details"][:10]:
-                    msg += "    - ID {} | Sheet: {} | {}\n".format(eid_int, tag_sheet, placed_in)
-            if summary["blocked"]:
-                msg += "\n  SKIPPED (changed in Central / edited by others): {}\n".format(len(summary["blocked"]))
-                msg += "\n".join(blocked_lines(summary["blocked"], 8)) + "\n"
-                msg += "  -> Synchronize with Central, then run Sync again.\n"
-            forms.alert(msg, title="Smart Callout Sync")
-        return
-
+def run_manager():
+    """Shift + Click: the manager window (all callout tags, sheet order, Refresh & Sync All)."""
     xaml_path = os.path.join(os.path.dirname(__file__), "ui.xaml")
     state = {}
-
     while True:
         win = SmartCalloutWindow(xaml_path, state=state)
         win.ShowDialog()
-
-        if win.pending_action == "pick_and_link" and win.action_config is not None:
-            state = win._state
-            _, msg = pick_and_link_tags_in_revit(doc, uidoc, win.action_config)
-            state["status"] = msg
-            continue
-        elif win.pending_action == "open_view" and win.action_config is not None:
+        if win.pending_action == "open_view" and win.action_config is not None:
             state = win._state
             _, msg = select_or_open_tag_view(
                 doc, uidoc,
@@ -1174,6 +1066,114 @@ def main():
             state["status"] = msg
             continue
         break
+
+
+def run_pick_workflow():
+    """Normal click: click ONE tag -> choose a view in the dialog -> tag is linked & filled. Repeat. ESC ends."""
+    picker_xaml = os.path.join(os.path.dirname(__file__), "pick_view.xaml")
+    sel_filter = GenericAnnotationSelectionFilter()
+    linked_total = 0
+
+    while True:
+        try:
+            ref = uidoc.Selection.PickObject(
+                ObjectType.Element, sel_filter,
+                "Click ONE callout tag to link it to a view  (press ESC when finished)")
+        except OperationCanceledException:
+            break
+
+        el = doc.GetElement(ref.ElementId)
+
+        # someone else editing it / changed in Central?  -> say who, right now
+        reason = central_block_reason(doc, el)
+        if reason:
+            forms.alert(
+                "This tag (ID {}) cannot be changed right now:\n\n    {}\n\n"
+                "Ask them to Synchronize with Central and relinquish it (or Reload Latest if it "
+                "changed in Central), then click it again.".format(eid_val(ref.ElementId), reason),
+                title="Smart Callout - tag is in use")
+            continue
+
+        sheet_map = build_view_sheet_map(doc)
+        items = [v for v in collect_linkable_views(doc, sheet_map) if v.IsPlaced]
+        items.sort(key=lambda v: (v.ViewName.lower(), v.SheetNo))        # alphabetical
+
+        tag_sheet, placed_in, _ = get_owner_sheet_and_view_info(doc, el, sheet_map)
+        ld = read_link_entity(el)
+        current_uid, current_txt = "", "not linked yet"
+        if ld is not None:
+            tv = resolve_target_view(doc, ld)
+            if tv is not None:
+                current_uid = tv.UniqueId
+                current_txt = "currently linked to: {}".format(get_elem_name(tv))
+            else:
+                current_txt = "linked view was deleted"
+        info = "Tag ID {}  |  {}  |  {}".format(eid_val(ref.ElementId), placed_in, current_txt)
+
+        win = ViewPickerWindow(picker_xaml, items, info, current_uid)
+        win.ShowDialog()
+        if win.selected_view is None:
+            continue                                  # cancelled -> pick another tag (ESC to finish)
+
+        cfg = {"target_view": win.selected_view, "prefer_title": False}
+        try:
+            count, blocked = link_element_ids_to_view(doc, [ref.ElementId], cfg)
+        except Exception as ex:
+            forms.alert("Could not link the tag:\n{}".format(ex), title="Smart Callout")
+            continue
+
+        if blocked:
+            forms.alert("This tag was NOT changed:\n\n{}".format("\n".join(blocked_lines(blocked))),
+                        title="Smart Callout - tag is in use")
+        else:
+            linked_total += count
+            try:
+                forms.toast("Linked -> {}".format(get_elem_name(cfg["target_view"])), title="Smart Callout")
+            except Exception:
+                pass
+
+
+# =============================================================================
+# ENTRY POINT
+# =============================================================================
+
+def is_shift_click():
+    """True when the ribbon button was Shift+Clicked (several detection methods)."""
+    try:
+        if __shiftclick__:                      # set by pyRevit
+            return True
+    except NameError:
+        pass
+    try:
+        if globals().get("__shiftclick__", False):
+            return True
+    except Exception:
+        pass
+    try:                                         # Shift key still held right now (WPF)
+        from System.Windows.Input import Keyboard, ModifierKeys
+        if (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift:
+            return True
+    except Exception:
+        pass
+    try:                                         # Shift key still held right now (WinForms)
+        clr.AddReference('System.Windows.Forms')
+        from System.Windows.Forms import Control, Keys
+        if (Control.ModifierKeys & Keys.Shift) == Keys.Shift:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def main():
+    if doc.IsFamilyDocument:
+        forms.alert("Please run Smart Callout inside a Revit Project (.rvt), not a Family file.", title="Smart Callout")
+        return
+
+    if is_shift_click():
+        run_manager()
+    else:
+        run_pick_workflow()
 
 
 if __name__ == "__main__":
