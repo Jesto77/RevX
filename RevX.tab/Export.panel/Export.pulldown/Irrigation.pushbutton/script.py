@@ -1,22 +1,16 @@
 # -*- coding: utf-8 -*-
 """
 Export & Merge DWG (one button)
-For each selected plan view: exports it as a merged-view DWG (Pattern +
-Blocks). Because Revit's multi-view merged export links the second view
-in as an external reference instead of inlining it, this step actually
-leaves TWO physical DWG files on disk for that one view (a master file
-+ an xref file). This tool then automatically imports both of those
-files into a blank scratch document at their original real-world
-coordinates and re-exports them as a single standalone DWG with no
-external references, deleting the two originals afterward - so you end
-up with one flattened file per view, with no manual second step. Your
-live project is never touched by the merge step.
+For each selected plan view: makes one temporary Hidden Line copy of the
+view, swaps shape-edited elements for flat copies, greys everything and
+exports a single DWG with links merged in. Because everything is in ONE
+view, Revit removes whatever is covered by the surface above it. Temporary
+views and copies are deleted afterwards.
 Author: Jesto Joy
 """
 
 from pyrevit import revit, DB, forms, script
 from System.Collections.Generic import List
-import clr
 import os
 import traceback
 
@@ -47,7 +41,6 @@ except Exception:
 EXPORT_SETUP_NAME = None
 
 TEMP_PAT_SUFFIX = "_TMP_PAT"
-TEMP_BLK_SUFFIX = "_TMP_BLK"
 
 GREY_RGB = (128, 128, 128)   # change this to lighten/darken the grey
 
@@ -126,19 +119,16 @@ def get_min_z_of_copies(document, copy_ids):
     return min_z
 
 
-def extend_pat_view_range(pat_view, min_z_offset):
+def extend_pat_view_range(view, min_z):
     try:
-        vr = pat_view.GetViewRange()
-        new_bottom = min_z_offset - 1.0
-
-        vr.SetOffset(DB.PlanViewPlane.BottomClipPlane, new_bottom)
-
-        try:
-            vr.SetOffset(DB.PlanViewPlane.ViewDepthPlane, new_bottom - 1.0)
-        except Exception:
-            pass
-
-        pat_view.SetViewRange(vr)
+        vr = view.GetViewRange()
+        rel = min_z - view.GenLevel.ProjectElevation - 1.0
+        if rel >= vr.GetOffset(DB.PlanViewPlane.BottomClipPlane):
+            return
+        depth = vr.GetOffset(DB.PlanViewPlane.ViewDepthPlane)
+        vr.SetOffset(DB.PlanViewPlane.BottomClipPlane, rel)
+        vr.SetOffset(DB.PlanViewPlane.ViewDepthPlane, min(depth, rel - 1.0))
+        view.SetViewRange(vr)
     except Exception:
         pass
 
@@ -555,6 +545,21 @@ def prepare_overlay_view(source_view, target_view):
         pass
 
 
+def force_hidden_line(view):
+    """Solid surfaces must hide everything below them."""
+    view.DisplayStyle = DB.DisplayStyle.HLR
+    try:
+        p = view.get_Parameter(DB.BuiltInParameter.VIEW_SHOW_HIDDEN_LINES)
+        if p and not p.IsReadOnly:
+            p.Set(0)    # none - no dashed lines for covered elements
+    except Exception:
+        pass
+    try:
+        view.SetUnderlayBaseLevel(DB.ElementId.InvalidElementId)
+    except Exception:
+        pass
+
+
 def hide_categories(view, categories):
     for cat in categories:
         try:
@@ -647,210 +652,6 @@ def verify_and_hide_originals(document, pat_view, copied_elements_map, flat_copi
 
 
 # -----------------------------------------------------------------------------
-# HELPERS - MERGE STEP (imports the two per-view DWGs into a blank scratch
-# document at their original coordinates, then re-exports as one file)
-# -----------------------------------------------------------------------------
-
-def get_scratch_plan_view_family_type(document):
-    for vft in DB.FilteredElementCollector(document).OfClass(DB.ViewFamilyType):
-        if vft.ViewFamily == DB.ViewFamily.FloorPlan:
-            return vft.Id
-    return None
-
-
-def get_scratch_level(document):
-    levels = DB.FilteredElementCollector(document).OfClass(DB.Level).ToElements()
-    if levels:
-        return levels[0]
-    return None
-
-
-def hide_all_categories_scratch(view, document):
-    for cat in document.Settings.Categories:
-        try:
-            if cat.get_AllowsVisibilityControl(view):
-                view.SetCategoryHidden(cat.Id, True)
-        except Exception:
-            pass
-
-
-def import_dwg_to_scratch(document, view, path):
-    options = DB.DWGImportOptions()
-    try:
-        # Origin-to-origin placement: puts the imported geometry back at
-        # the exact real-world coordinates it was exported from, so the
-        # two files land in the correct position relative to each other
-        # automatically - no manual nudging.
-        options.Placement = DB.ImportPlacement.Origin
-    except Exception:
-        pass
-    try:
-        # Changed to True: importing as a view-specific 2D element allows 
-        # Revit to control its visual overlay Draw Order (Send to Back / Bring to Front)
-        options.ThisViewOnly = True
-    except Exception:
-        pass
-    try:
-        # Keep exact RGB values on import instead of snapping to the
-        # nearest AutoCAD Color Index (ACI) palette entry.
-        options.ColorMode = DB.ImportColorMode.Preserved
-    except Exception:
-        pass
-
-    ref = clr.Reference[DB.ElementId]()
-    document.Import(path, options, view, ref)
-    return ref.Value
-
-
-def merge_two_dwgs(paths, save_path, original_options):
-    """Imports the two files in `paths` into a blank scratch document at
-    their original real-world coordinates, sorts their drawing order, 
-    exports the combined content as a single DWG named after `save_path`
-    using copied configuration settings, then closes the scratch document
-    without saving."""
-    folder     = os.path.dirname(save_path)
-    final_name = safe_filename(os.path.splitext(os.path.basename(save_path))[0])
-
-    scratch_doc = app.NewProjectDocument(DB.UnitSystem.Metric)
-
-    try:
-        vft_id = get_scratch_plan_view_family_type(scratch_doc)
-        level  = get_scratch_level(scratch_doc)
-        if not vft_id or not level:
-            output.print_md("**Merge stopped:** the blank scratch document has no "
-                             "floor plan view type / level to host the merge.")
-            return None
-
-        # Sort paths to identify pattern DWG vs blocks DWG
-        pat_path = None
-        blk_path = None
-        for path in paths:
-            filename = os.path.basename(path).lower()
-            if "blk" in filename or "temp_blk" in filename:
-                blk_path = path
-            else:
-                pat_path = path
-
-        # Fallback if identification name logic fails to separate them
-        if (not pat_path or not blk_path) and len(paths) >= 2:
-            pat_path = paths[0]
-            blk_path = paths[1]
-
-        t = DB.Transaction(scratch_doc, "Merge DWGs - import")
-        t.Start()
-        try:
-            # 1. Copy DWG Export Settings from source project to scratch project.
-            try:
-                source_settings = DB.FilteredElementCollector(doc).OfClass(DB.ExportDWGSettings).ToElementIds()
-                if source_settings.Count > 0:
-                    copy_opts = DB.CopyPasteOptions()
-                    DB.ElementTransformUtils.CopyElements(doc, source_settings, scratch_doc, DB.Transform.Identity, copy_opts)
-            except Exception:
-                pass
-
-            temp_view = DB.ViewPlan.Create(scratch_doc, vft_id, level.Id)
-            hide_all_categories_scratch(temp_view, scratch_doc)
-
-            pat_id = None
-            blk_id = None
-
-            # 2. Import Pattern (Floors, Topography etc.)
-            if pat_path:
-                pat_id = import_dwg_to_scratch(scratch_doc, temp_view, pat_path)
-
-            # 3. Import Blocks (Walls, detail items, annotations, etc.)
-            if blk_path:
-                blk_id = import_dwg_to_scratch(scratch_doc, temp_view, blk_path)
-
-            # 4. Explicit Draw Order Manipulation
-            if pat_id and blk_id:
-                try:
-                    # Push pattern drawing (Floors/Topography) to the back
-                    DB.DetailElementOrderUtils.SendToBack(scratch_doc, temp_view, pat_id)
-                    # Pull blocks/linework drawing to the front
-                    DB.DetailElementOrderUtils.BringToFront(scratch_doc, temp_view, blk_id)
-                except Exception:
-                    pass
-
-            scratch_doc.Regenerate()
-            t.Commit()
-        except Exception:
-            t.RollBack()
-            raise
-
-        # 5. Build match-mapped export options for the scratch doc
-        exp_options = None
-        if EXPORT_SETUP_NAME:
-            try:
-                names = [s.Name for s in DB.FilteredElementCollector(scratch_doc).OfClass(DB.ExportDWGSettings)]
-                if EXPORT_SETUP_NAME in names:
-                    exp_options = DB.DWGExportOptions.GetPredefinedOptions(scratch_doc, EXPORT_SETUP_NAME)
-            except Exception:
-                pass
-
-        if not exp_options:
-            exp_options = DB.DWGExportOptions()
-            # Map configuration properties from our source run to avoid color conversion issues
-            try:
-                exp_options.Colors = original_options.Colors
-            except Exception:
-                exp_options.Colors = DB.ExportColorMode.TrueColorPerView
-            try:
-                exp_options.FileVersion = original_options.FileVersion
-            except Exception:
-                pass
-            try:
-                exp_options.LineScaling = original_options.LineScaling
-            except Exception:
-                pass
-            try:
-                exp_options.TargetUnit = original_options.TargetUnit
-            except Exception:
-                pass
-            try:
-                exp_options.PropOverrides = DB.PropOverrideMode.ByEntity
-            except Exception:
-                pass
-
-        exp_options.MergedViews = False  # Keep single view flat file representation
-
-        ids = List[DB.ElementId]()
-        ids.Add(temp_view.Id)
-
-        before      = list_dwgs(folder)
-        target_path = os.path.join(folder, final_name + ".dwg")
-        safe_delete(target_path)
-
-        scratch_doc.Export(folder, final_name, ids, exp_options)
-
-        if os.path.exists(target_path):
-            return target_path
-
-        new_dwg = get_newest_new_dwg(folder, before)
-        if new_dwg and os.path.exists(new_dwg):
-            try:
-                safe_delete(target_path)
-                os.rename(new_dwg, target_path)
-                return target_path
-            except Exception:
-                return new_dwg
-
-        return None
-
-    except Exception:
-        output.print_md("**Merge FAILED** —")
-        output.print_code(traceback.format_exc())
-        return None
-
-    finally:
-        # Close without saving
-        try:
-            scratch_doc.Close(False)
-        except Exception:
-            pass
-
-
-# -----------------------------------------------------------------------------
 # MAIN
 # -----------------------------------------------------------------------------
 
@@ -880,9 +681,7 @@ def main():
     options  = get_export_options(doc, EXPORT_SETUP_NAME)
     grey_ogs = build_grey_override()
 
-    # For each selected view: export it (producing a master file + an
-    # xref file), then immediately flatten that pair into one standalone
-    # DWG and delete the two originals, before moving to the next view.
+    # One temporary view and one DWG per selected view.
     for source_view in selected_views:
         base_name = safe_filename(source_view.Name)
 
@@ -894,58 +693,31 @@ def main():
             with revit.Transaction(
                     "Create temp export views: " + source_view.Name):
 
-                # PATTERN VIEW - floors/roofs/stairs/toposolid pattern fill
+                # ONE VIEW for everything, so covered lines are removed
                 pat_view = duplicate_view(
                     source_view, source_view.Name + TEMP_PAT_SUFFIX)
                 detach_view_template(pat_view)
                 prepare_overlay_view(source_view, pat_view)
-
-                # Collect categories from the DETACHED temp view, not the
-                # (possibly template-locked) source view.
-                model_cats = collect_categories(
-                    doc, pat_view, DB.CategoryType.Model)
-                anno_cats  = collect_categories(
-                    doc, pat_view, DB.CategoryType.Annotation)
-
-                block_ids = set()
-                for cat in model_cats:
-                    cid = eid_val(cat.Id)
-                    if cid not in pattern_ids:
-                        block_ids.add(cid)
-
-                hide_categories_by_ids(pat_view, block_ids, model_cats)
-                hide_categories(pat_view, anno_cats)
-                hide_unwanted_categories(pat_view, doc)
-
-                # BLOCKS VIEW - everything else
-                blk_view = duplicate_view(
-                    source_view, source_view.Name + TEMP_BLK_SUFFIX)
-                detach_view_template(blk_view)
-                prepare_overlay_view(source_view, blk_view)
+                force_hidden_line(pat_view)
                 try:
-                    blk_view.DetailLevel = DB.ViewDetailLevel.Fine
+                    pat_view.DetailLevel = DB.ViewDetailLevel.Fine
                 except Exception:
                     pass
-                hide_categories_by_ids(blk_view, pattern_ids, model_cats)
-                hide_categories(blk_view, anno_cats)
-                hide_unwanted_categories(blk_view, doc)
+
+                anno_cats = collect_categories(
+                    doc, pat_view, DB.CategoryType.Annotation)
+                hide_categories(pat_view, anno_cats)
+                hide_unwanted_categories(pat_view, doc)
 
                 # GREY & PATTERN REMOVAL OVERRIDE - Applies to ALL Categories AND Subcategories
                 if APPLY_GREY_OVERRIDE:
                     force_link_overrides(pat_view, doc, grey_ogs)
-                    force_link_overrides(blk_view, doc, grey_ogs)
                     force_cad_overrides(pat_view, doc, grey_ogs)
-                    force_cad_overrides(blk_view, doc, grey_ogs)
 
                     for cat in doc.Settings.Categories:
                         try:
                             if cat.get_AllowsVisibilityControl(pat_view):
                                 pat_view.SetCategoryOverrides(cat.Id, grey_ogs)
-                        except Exception:
-                            pass
-                        try:
-                            if cat.get_AllowsVisibilityControl(blk_view):
-                                blk_view.SetCategoryOverrides(cat.Id, grey_ogs)
                         except Exception:
                             pass
                         # Subcategories
@@ -958,19 +730,12 @@ def main():
                                             pat_view.SetCategoryOverrides(subcat.Id, grey_ogs)
                                     except Exception:
                                         pass
-                                    try:
-                                        if subcat.get_AllowsVisibilityControl(blk_view):
-                                            blk_view.SetCategoryOverrides(subcat.Id, grey_ogs)
-                                    except Exception:
-                                        pass
                         except Exception:
                             pass
 
                     strip_railing_hatches(pat_view, doc, grey_ogs)
-                    strip_railing_hatches(blk_view, doc, grey_ogs)
 
                     force_all_elements_grey(pat_view, doc, grey_ogs)
-                    force_all_elements_grey(blk_view, doc, grey_ogs)
 
                 # SCAN & COPY SHAPE-EDITED ELEMENTS
                 for cat in pattern_cats:
@@ -1020,12 +785,11 @@ def main():
                     # EXTEND VIEW RANGE IF COPIES BELOW LEVEL
                     if flat_copies:
                         min_z = get_min_z_of_copies(doc, flat_copies)
-                        if min_z < 0:
-                            extend_pat_view_range(pat_view, min_z)
-                            try:
-                                doc.Regenerate()
-                            except Exception:
-                                pass
+                        extend_pat_view_range(pat_view, min_z)
+                        try:
+                            doc.Regenerate()
+                        except Exception:
+                            pass
 
                     # VERIFY COPIES VISIBLE THEN HIDE ORIGINALS
                     unsafe_copies = verify_and_hide_originals(
@@ -1042,14 +806,11 @@ def main():
 
                 doc.Regenerate()
 
-                temp_ids = [pat_view.Id, blk_view.Id] + flat_copies
+                temp_ids = [pat_view.Id] + flat_copies
 
-            # EXPORT - both temp views exported together with MergedViews True.
-            view_ids_to_export = [pat_view.Id, blk_view.Id]
+            # EXPORT - MergedViews=True keeps linked models inside the DWG
             raw_paths, export_ok = export_views_raw(
-                doc, folder, base_name,
-                [pat_view.Name, blk_view.Name],
-                view_ids_to_export, options)
+                doc, folder, base_name, [pat_view.Name], [pat_view.Id], options)
 
             if not raw_paths:
                 output.print_md(
@@ -1058,27 +819,14 @@ def main():
                         source_view.Name, export_ok, folder))
                 continue
 
-            # MERGE - flatten whatever files that export produced into one
-            # standalone DWG named after the view, then delete the
-            # originals. Runs in a throwaway scratch document.
             final_target = os.path.join(folder, base_name + ".dwg")
-            merged_path = merge_two_dwgs(raw_paths, final_target, options)
+            if len(raw_paths) == 1 and raw_paths[0] != final_target:
+                os.rename(raw_paths[0], final_target)
+                raw_paths = [final_target]
 
-            if merged_path:
-                output.print_md("**{}**: merged file exported to `{}`".format(
-                    source_view.Name, merged_path))
-                for p in raw_paths:
-                    try:
-                        if os.path.exists(p) and os.path.abspath(p) != os.path.abspath(merged_path):
-                            os.remove(p)
-                    except Exception:
-                        output.print_md("Could not delete intermediate file: `{}`".format(p))
-            else:
-                output.print_md(
-                    "**{}**: merge FAILED - the original exported file(s) "
-                    "are still on disk, nothing was deleted:".format(source_view.Name))
-                for p in raw_paths:
-                    output.print_md("- `{}`".format(p))
+            for p in raw_paths:
+                output.print_md("**{}**: exported `{}`".format(
+                    source_view.Name, p))
 
         except Exception:
             output.print_md("**{}**: FAILED —".format(source_view.Name))
