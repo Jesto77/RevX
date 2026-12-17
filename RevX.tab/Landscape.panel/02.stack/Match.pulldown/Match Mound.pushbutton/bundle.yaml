@@ -1,0 +1,7 @@
+title: Match Mound
+author: Jesto Joy
+tooltip: >-
+  Snaps the shape-edit points of cut mound pieces (Toposolids / Floors) to the
+  original mound surface. Select the pieces and the new floor as targets, then
+  pick the original mound as the source. Cut edges get exact points on the
+  source surface, and the result is measured and corrected.
