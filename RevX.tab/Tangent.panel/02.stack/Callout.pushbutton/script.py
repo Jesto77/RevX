@@ -69,7 +69,7 @@ SHEET_PARAM_CANDIDATES = ("Sheet No.", "Sheet Number", "Sheet No", "SHEET NO.")
 VIEW_NAME_PARAM_CANDIDATES = ("View Name", "Title on Sheet", "VIEW NAME")
 DESC1_PARAM_CANDIDATES = ("Description 1", "DESCRIPTION 1")
 
-TRIM_HYPHEN = True      # keep only text before " - " in View Name / Description 1
+TRIM_HYPHEN = True      # keep only text before the first hyphen in View Name / Description 1
 DEFAULT_UNPLACED_SHEET = "---"
 DEFAULT_UNPLACED_DETAIL = "--"
 
@@ -381,10 +381,12 @@ def build_view_sheet_map(document):
 
 
 def trim_view_name_at_hyphen(name):
-    """Keep only text before a separator hyphen (e.g. 'paving type 01 - plan' -> 'paving type 01')."""
+    """Keep only the text before the FIRST hyphen, with or without spaces
+    around it ('paving 01 - plan', 'paving 01- plan', 'paving 01 -plan' and
+    'paving 01-plan' all give 'paving 01'). En/em dashes count as hyphens."""
     if not name:
         return ""
-    parts = re.split(r'\s+-\s*|\s*-\s+', name, 1)
+    parts = re.split(u'[-\u2010\u2011\u2012\u2013\u2014]', name, 1)
     if len(parts) > 1:
         trimmed = parts[0].strip()
         return trimmed if trimmed else name.strip()
