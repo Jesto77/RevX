@@ -48,6 +48,14 @@ _PLAUSIBLE_FONT_MIN = 5.0
 _PLAUSIBLE_FONT_MAX = 24.0
 
 
+def _eid(e):
+    """ElementId -> int on every Revit version (IntegerValue was removed in 2026)."""
+    try:
+        return int(e.Value)
+    except Exception:
+        return int(e.IntegerValue)
+
+
 def convert_text_size_to_points(ts):
     """Try both raw and feet-converted interpretations of TextSize,
     keep whichever lands in a plausible schedule-text range."""
@@ -247,7 +255,7 @@ def get_image_id_from_element(element):
             try:
                 if param.StorageType == StorageType.ElementId:
                     val = param.AsElementId()
-                    if val and val != ElementId.InvalidElementId and val.IntegerValue > 0:
+                    if val and val != ElementId.InvalidElementId and _eid(val) > 0:
                         candidate = doc.GetElement(val)
                         if candidate and isinstance(candidate, ImageType):
                             return val
@@ -263,7 +271,7 @@ def get_image_id_from_element(element):
             param = element.get_Parameter(bip)
             if param:
                 val = param.AsElementId()
-                if val and val != ElementId.InvalidElementId and val.IntegerValue > 0:
+                if val and val != ElementId.InvalidElementId and _eid(val) > 0:
                     return val
         except:
             continue
@@ -279,7 +287,7 @@ def get_image_id_from_element(element):
                         try:
                             if param.StorageType == StorageType.ElementId:
                                 val = param.AsElementId()
-                                if val and val != ElementId.InvalidElementId and val.IntegerValue > 0:
+                                if val and val != ElementId.InvalidElementId and _eid(val) > 0:
                                     candidate = doc.GetElement(val)
                                     if candidate and isinstance(candidate, ImageType):
                                         return val
@@ -294,7 +302,7 @@ def get_image_id_from_element(element):
                         param = elem_type.get_Parameter(bip)
                         if param:
                             val = param.AsElementId()
-                            if val and val != ElementId.InvalidElementId and val.IntegerValue > 0:
+                            if val and val != ElementId.InvalidElementId and _eid(val) > 0:
                                 return val
                     except:
                         continue
@@ -315,7 +323,7 @@ def save_image_to_file(image_id, temp_dir):
 
         # Check existing
         for ext in ['.png', '.jpg', '.jpeg', '.bmp']:
-            existing = os.path.join(temp_dir, "img_{}{}".format(image_id.IntegerValue, ext))
+            existing = os.path.join(temp_dir, "img_{}{}".format(_eid(image_id), ext))
             if os.path.exists(existing):
                 return existing
 
@@ -324,7 +332,7 @@ def save_image_to_file(image_id, temp_dir):
             path_prop = image_element.Path
             if path_prop and os.path.exists(path_prop):
                 ext = os.path.splitext(path_prop)[1].lower() or '.png'
-                dest = os.path.join(temp_dir, "img_{}{}".format(image_id.IntegerValue, ext))
+                dest = os.path.join(temp_dir, "img_{}{}".format(_eid(image_id), ext))
                 shutil.copy(path_prop, dest)
                 return dest
         except:
@@ -334,7 +342,7 @@ def save_image_to_file(image_id, temp_dir):
         try:
             img = image_element.GetImage()
             if img is not None:
-                dest = os.path.join(temp_dir, "img_{}.png".format(image_id.IntegerValue))
+                dest = os.path.join(temp_dir, "img_{}.png".format(_eid(image_id)))
                 img.Save(dest)
                 return dest
         except:
@@ -348,7 +356,7 @@ def save_image_to_file(image_id, temp_dir):
                     ext_ref.GetAbsolutePath())
                 if path and os.path.exists(path):
                     ext = os.path.splitext(path)[1].lower() or '.png'
-                    dest = os.path.join(temp_dir, "img_{}{}".format(image_id.IntegerValue, ext))
+                    dest = os.path.join(temp_dir, "img_{}{}".format(_eid(image_id), ext))
                     shutil.copy(path, dest)
                     return dest
         except:
@@ -398,7 +406,7 @@ def find_image_column_indices(schedule):
                 if any(w in fnl for w in ['image', 'picture', 'photo']):
                     is_image = True
                 try:
-                    if param_id.IntegerValue in [
+                    if _eid(param_id) in [
                         int(BuiltInParameter.ALL_MODEL_IMAGE),
                         int(BuiltInParameter.ALL_MODEL_TYPE_IMAGE)
                     ]:
@@ -568,6 +576,121 @@ def apply_full_borders(ws, start_row, end_row, n_cols):
 # ============================================================
 # Export Section
 # ============================================================
+# ============================================================
+# Cell value writer (keeps every Revit value, never leaves blanks)
+# ============================================================
+import re as _re
+_NUM_RE = _re.compile(r'^-?(0|[1-9]\d{0,14})(\.\d+)?$')
+WRITE_FAILURES = []
+
+
+def write_cell_value(cell, text, where=""):
+    """Plain numbers go in as real numbers (same decimals as Revit shows).
+    Everything else goes in as TEXT, so Excel can never turn it into a
+    formula, date or error (e.g. '-', '+5', '=', '1/2', '001', 'A-01')."""
+    if text is None:
+        text = ''
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if text == '':
+        return True
+
+    if _NUM_RE.match(text.strip()):
+        t = text.strip()
+        try:
+            dec = len(t.split('.')[1]) if '.' in t else 0
+            com_set(cell, "NumberFormat", "0" if dec == 0 else "0." + "0" * dec)
+            com_set(cell, "Value2", float(t))
+            return True
+        except:
+            pass
+
+    try:
+        com_set(cell, "NumberFormat", "@")      # text format BEFORE the value
+    except:
+        pass
+    for attempt in (text, "'" + text):
+        try:
+            com_set(cell, "Value2", attempt)
+            return True
+        except:
+            continue
+    try:
+        com_set(cell, "Formula", "'" + text)
+        return True
+    except:
+        pass
+    WRITE_FAILURES.append(where)
+    return False
+
+
+# ============================================================
+# Native Revit export used to RECOVER cells GetCellText returns empty
+# ============================================================
+CURRENT_GRID = []
+
+
+def build_native_grid(schedule, temp_dir):
+    """Revit's own schedule export (tab separated) as a list of rows."""
+    try:
+        from Autodesk.Revit.DB import ViewScheduleExportOptions, ExportTextQualifier
+        opts = ViewScheduleExportOptions()
+        opts.FieldDelimiter = "\t"
+        try:
+            opts.TextQualifier = getattr(ExportTextQualifier, "None")
+        except Exception:
+            pass
+        try:
+            opts.Title = False
+        except Exception:
+            pass
+        fname = "nat_{}.txt".format(_eid(schedule.Id))
+        schedule.Export(temp_dir, fname, opts)
+        path = os.path.join(temp_dir, fname)
+        raw = open(path, "rb").read()
+        text = None
+        for enc in ("utf-8-sig", "utf-16", "cp1252"):
+            try:
+                text = raw.decode(enc)
+                break
+            except Exception:
+                continue
+        if text is None:
+            return []
+        rows = [ln.split("\t") for ln in text.replace("\r\n", "\n").split("\n")]
+        return [[c.strip().strip('"') for c in r] for r in rows]
+    except Exception as e:
+        logger.debug("native export error: {}".format(e))
+        return []
+
+
+def align_rows(section, grid):
+    """Map table row index -> grid row index by matching the cells Revit
+    DID return, walking both in order."""
+    mapping = {}
+    if not grid:
+        return mapping
+    j = 0
+    n_cols = section.NumberOfColumns
+    for r in range(section.NumberOfRows):
+        known = []
+        for c in range(n_cols):
+            try:
+                t = (section.GetCellText(r, c) or "").strip()
+            except Exception:
+                t = ""
+            if t:
+                known.append((c, t))
+        if not known:
+            continue
+        for k in range(j, len(grid)):
+            row = grid[k]
+            if all(c < len(row) and row[c] == t for c, t in known):
+                mapping[r] = k
+                j = k + 1
+                break
+    return mapping
+
+
 def export_section(schedule, section_type, ws, start_row, temp_dir,
                    image_cols, row_elements, apply_col_widths=False,
                    apply_default_header_style=False,
@@ -585,6 +708,21 @@ def export_section(schedule, section_type, ws, start_row, temp_dir,
 
     if n_rows == 0 or n_cols == 0:
         return start_row, [], start_element_idx
+
+    row_map = {}
+    if section_type == SectionType.Body and CURRENT_GRID:
+        try:
+            row_map = align_rows(section, CURRENT_GRID)
+        except Exception:
+            row_map = {}
+        # fallback: take the LAST n rows of Revit's own export as the body
+        if len(row_map) < max(1, n_rows // 2):
+            g = list(CURRENT_GRID)
+            while g and not any(x.strip() for x in g[-1]):
+                g.pop()
+            if len(g) >= n_rows:
+                base = len(g) - n_rows
+                row_map = dict((r_, base + r_) for r_ in range(n_rows))
 
     merged_tracker = set()
     image_cells = []
@@ -643,6 +781,29 @@ def export_section(schedule, section_type, ws, start_row, temp_dir,
 
             fmt = get_cell_format(section, r, c)
 
+            if merge_info and not (fmt['text'] or '').strip():
+                try:
+                    t_, b_, l_, r_ = merge_info
+                    for mr in range(t_, b_ + 1):
+                        for mc in range(l_, r_ + 1):
+                            alt = section.GetCellText(mr, mc) or ''
+                            if alt.strip():
+                                fmt['text'] = alt
+                                raise StopIteration
+                except StopIteration:
+                    pass
+                except:
+                    pass
+
+            if (section_type == SectionType.Body
+                    and not (fmt['text'] or '').strip() and r in row_map):
+                try:
+                    grow = CURRENT_GRID[row_map[r]]
+                    if c < len(grow) and grow[c].strip():
+                        fmt['text'] = grow[c]
+                except Exception:
+                    pass
+
             if apply_default_header_style and fmt['bg_color'] is None:
                 fmt['bg_color'] = 0xD9D9D9
                 fmt['bold'] = True
@@ -661,13 +822,8 @@ def export_section(schedule, section_type, ws, start_row, temp_dir,
                         logger.debug("Row img err: {}".format(e))
 
             if not image_path:
-                try:
-                    com_set(cell, "Value2", fmt['text'])
-                except:
-                    try:
-                        com_set(cell, "Value", fmt['text'])
-                    except:
-                        pass
+                write_cell_value(cell, fmt['text'],
+                                 "{} r{} c{}".format(schedule.Name, r + 1, c + 1))
             else:
                 try:
                     com_set(cell, "Value2", "")
@@ -806,6 +962,8 @@ def insert_images(ws, image_cells):
 # Populate Worksheet
 # ============================================================
 def populate_worksheet(schedule, ws, temp_dir):
+    global CURRENT_GRID
+    CURRENT_GRID = build_native_grid(schedule, temp_dir)
     image_cols = find_image_column_indices(schedule)
     row_elements = get_schedule_body_elements(schedule)
 
@@ -1057,6 +1215,9 @@ def main():
             shutil.rmtree(temp_dir, ignore_errors=True)
         except: pass
 
+    if WRITE_FAILURES:
+        output.print_md("⚠ **{} cell(s) could not be written:** {}".format(
+            len(WRITE_FAILURES), ", ".join(WRITE_FAILURES[:20])))
     output.print_md("---")
     output.print_md("## ✔ Done: {} succeeded | ✖ {} failed".format(success_count, fail_count))
 

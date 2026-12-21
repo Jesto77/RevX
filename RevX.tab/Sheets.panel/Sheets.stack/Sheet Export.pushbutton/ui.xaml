@@ -942,8 +942,9 @@
                         <TextBlock x:Name="TxtStatusCreate" VerticalAlignment="Center" Foreground="#FF404040"/>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button x:Name="BtnBack3" Style="{StaticResource NavButton}" Content="Back" Margin="0,0,6,0"/>
-                            <Button x:Name="BtnCancelExport" Style="{StaticResource NavButton}" Content="Cancel"
-                                    Margin="0,0,6,0" IsEnabled="False"/>
+                            <Button x:Name="BtnCancelExport" Style="{StaticResource NavButton}" Content="Stop"
+                                    Margin="0,0,6,0" IsEnabled="False"
+                                    Foreground="#FFB00020" FontWeight="SemiBold"/>
                             <Button x:Name="BtnCreate" Style="{StaticResource NavButton}" Content="Create"
                                     FontWeight="SemiBold" MinWidth="120"/>
                         </StackPanel>

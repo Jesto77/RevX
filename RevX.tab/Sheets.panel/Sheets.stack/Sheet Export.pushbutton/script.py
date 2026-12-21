@@ -1852,8 +1852,25 @@ class SheetExportWindow(forms.WPFWindow):
             os.startfile(path)
 
     def on_cancel(self, sender, args):
-        self._cancel = True
-        self._log("Cancel requested - finishing current file...")
+        """STOP: ask first; on Yes nothing more is exported until Create is
+        pressed again. Runs while the export loop is paused (same UI thread),
+        so no further file can start while the question is open."""
+        if not self._busy or self._cancel or getattr(self, "_asking_stop", False):
+            return
+        self._asking_stop = True
+        try:
+            sure = forms.alert(
+                "Stop printing completely?\n\n"
+                "No further files will be exported. Files already finished "
+                "are kept. You can start again with Create.",
+                title="Stop export", yes=True, no=True)
+        finally:
+            self._asking_stop = False
+        if sure:
+            self._cancel = True
+            self.BtnCancelExport.IsEnabled = False
+            self.TxtProgress.Text = "Stopping..."
+            self._log("STOPPED by user - no further files will be exported.")
 
     def _log(self, message):
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -2046,7 +2063,10 @@ class SheetExportWindow(forms.WPFWindow):
         ok = sum(1 for r in records if r[3] == "OK")
         self._log("Finished in %.1f s - %d succeeded, %d failed."
                   % (elapsed, ok, len(records) - ok))
-        self.TxtProgress.Text = "Done - %d file(s) in %.1f s" % (ok, elapsed)
+        if self._cancel:
+            self.TxtProgress.Text = "STOPPED - %d file(s) exported in %.1f s" % (ok, elapsed)
+        else:
+            self.TxtProgress.Text = "Done - %d file(s) in %.1f s" % (ok, elapsed)
 
         if self.ChkLog.IsChecked and records:
             self._write_log(records)
@@ -2177,6 +2197,8 @@ class SheetExportWindow(forms.WPFWindow):
             opt.FileName = name
             ids = List[ElementId]([i.Id for i in items])
             self._set_progress(0, 1, "PDF (combined)")
+            if self._cancel:
+                return
             try:
                 doc.Export(folder, ids, opt)
                 records.append(("PDF", "%d items" % total,
@@ -2195,6 +2217,8 @@ class SheetExportWindow(forms.WPFWindow):
             folder = self._output_dir("PDF", item)
             fname = self._resolve_filename(item, cfg)
             self._set_progress(index - 1, total, "PDF  " + fname)
+            if self._cancel:
+                break
             try:
                 opt = base_options()
                 opt.Combine = False
@@ -2339,6 +2363,8 @@ class SheetExportWindow(forms.WPFWindow):
             folder = self._output_dir("DWG", item)
             fname = self._resolve_filename(item, cfg)
             self._set_progress(index - 1, total, "DWG  " + fname)
+            if self._cancel:
+                break
             try:
                 ids = List[ElementId]([item.Id])
                 _before = self._snapshot_images(folder)
@@ -2380,6 +2406,8 @@ class SheetExportWindow(forms.WPFWindow):
             folder = self._output_dir("DGN", item)
             fname = self._resolve_filename(item, cfg)
             self._set_progress(index - 1, total, "DGN  " + fname)
+            if self._cancel:
+                break
             try:
                 ids = List[ElementId]([item.Id])
                 _before = self._snapshot_images(folder)
@@ -2453,6 +2481,8 @@ class SheetExportWindow(forms.WPFWindow):
         if self.ChkDwfMerge.IsChecked:
             fname = sanitize(self.TxtCombinedName.Text or "Combined", True)
             self._set_progress(0, 1, "DWF (merged)")
+            if self._cancel:
+                return
             try:
                 export_batch(items, fname)
                 records.append(("DWF", "%d items" % len(items),
@@ -2473,6 +2503,8 @@ class SheetExportWindow(forms.WPFWindow):
             folder = self._output_dir("DWF", item)
             fname = self._resolve_filename(item, cfg)
             self._set_progress(index - 1, total, "DWF  " + fname)
+            if self._cancel:
+                break
             try:
                 export_batch([item], fname)
                 records.append(("DWF", item.Number or item.Name,
@@ -2591,6 +2623,8 @@ class SheetExportWindow(forms.WPFWindow):
             pass
 
         self._set_progress(0, 1, "NWC  " + fname)
+        if self._cancel:
+            return
         target = os.path.join(folder, fname + ".nwc")
         if os.path.isfile(target) and self.ChkOverwrite.IsChecked:
             try:
@@ -2697,6 +2731,8 @@ class SheetExportWindow(forms.WPFWindow):
                 pass
 
         self._set_progress(0, 1, "IFC  " + fname)
+        if self._cancel:
+            return
         try:
             # IFC export must run inside a transaction
             trans = Transaction(doc, "IFC Export")
@@ -2735,6 +2771,8 @@ class SheetExportWindow(forms.WPFWindow):
             folder = self._output_dir("IMG", item)
             fname = self._resolve_filename(item, cfg)
             self._set_progress(index - 1, total, "IMG  " + fname)
+            if self._cancel:
+                break
             try:
                 opt = ImageExportOptions()
                 opt.ZoomType = (ZoomFitType.FitToPage
