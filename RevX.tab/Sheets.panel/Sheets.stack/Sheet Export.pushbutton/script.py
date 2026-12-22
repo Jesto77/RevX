@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import json
+import time
 import shutil
 import codecs
 import datetime
@@ -1889,8 +1890,76 @@ class SheetExportWindow(forms.WPFWindow):
     def _set_progress(self, done, total, label):
         self.Progress.Maximum = max(total, 1)
         self.Progress.Value = done
-        self.TxtProgress.Text = "%d / %d  %s" % (done, total, label)
+        self.TxtProgress.Text = "%s  |  %d / %d  %s" % (
+            self._eta_text(done, label), done, total, label)
         self._pump()
+
+    # ---------------------------- time left ---------------------------- #
+    def _start_eta(self, formats, count):
+        """Plan of the run: (format, file count, is one single step)."""
+        single = set(["NWC", "IFC"])
+        if self.ChkCombinePDF.IsChecked:
+            single.add("PDF")
+        if self.ChkDwfMerge.IsChecked:
+            single.add("DWF")
+        self._eta_plan = [(f, 1 if f in single else count, f in single)
+                          for f in formats]
+        self._eta_start = {}          # format -> clock time it started
+        self._eta_stats = {}          # format -> (files done, seconds spent)
+        self._eta_finished = set()
+
+    @staticmethod
+    def _duration(seconds):
+        seconds = int(round(seconds))
+        hours, rest = divmod(seconds, 3600)
+        minutes, secs = divmod(rest, 60)
+        if hours:
+            return "%d h %02d min" % (hours, minutes)
+        if minutes:
+            return "%d min %02d s" % (minutes, secs)
+        return "%d s" % secs
+
+    def _eta_text(self, done, label):
+        """Time left and files pending, over every ticked format."""
+        current = label.split()[0]
+        now = time.time()
+        started = self._eta_start.setdefault(current, now)
+        self._eta_stats[current] = (done, now - started)
+
+        timed = [self._eta_stats[f] for f, _, one in self._eta_plan
+                 if not one and f in self._eta_stats]
+        files = sum(d for d, _ in timed)
+        average = sum(t for _, t in timed) / files if files else None
+
+        left, pending, waiting, untimed = 0.0, 0, False, []
+        for fmt, units, one in self._eta_plan:
+            if fmt in self._eta_finished:
+                continue
+            count, spent = self._eta_stats.get(fmt, (0, 0.0))
+            remaining = units - count
+            if remaining <= 0:
+                continue
+            pending += remaining
+            if one:
+                untimed.append(fmt)
+                continue
+            rate = spent / count if count else average
+            if rate is None:
+                waiting = True
+            else:
+                left += rate * remaining
+
+        if waiting:
+            text = "Estimating after first file"
+        elif left:
+            text = "About %s left" % self._duration(left)
+        elif untimed:
+            text = "No estimate"
+        else:
+            text = "Almost done"
+        if untimed:
+            text += " (+ %s, cannot be timed)" % ", ".join(untimed)
+        return "%s, %d pending" % (text, pending)
 
     # ------------------------------------------------------------------ #
     #  LINK IMAGES  (raster images written next to DWG/DGN exports)
@@ -2044,12 +2113,15 @@ class SheetExportWindow(forms.WPFWindow):
         self._log("Export started - %d item(s), format(s): %s"
                   % (len(items), ", ".join(formats)))
 
+        self._start_eta(formats, len(items))
+
         try:
             for fmt in formats:
                 if self._cancel:
                     break
                 handler = getattr(self, "_export_" + fmt.lower())
                 handler(items, cfg, records)
+                self._eta_finished.add(fmt)
         except Exception:
             self._log("FATAL: " + traceback.format_exc().splitlines()[-1])
             logger.error(traceback.format_exc())
