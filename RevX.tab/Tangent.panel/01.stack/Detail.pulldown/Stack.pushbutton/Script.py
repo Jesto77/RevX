@@ -1063,10 +1063,11 @@ class StackerForm(Form):
         elif args.ColumnIndex == 5:  # Offset
             try:
                 raw = safe_str(self.stack_grid.Rows[args.RowIndex].Cells[5].Value)
-                self.stack_items[args.RowIndex]['sub_offset_mm'] = float(raw)
+                self.stack_items[args.RowIndex]['sub_offset_mm'] = float(
+                    raw.strip().replace(',', '.'))
             except:
                 self.stack_items[args.RowIndex]['sub_offset_mm'] = 0.0
-            self._refresh_stack_grid()
+                self.stack_grid.Rows[args.RowIndex].Cells[5].Value = "0.0"
 
     def _on_move_up(self, s, a):
         if self.stack_grid.SelectedRows.Count == 0:
@@ -1136,21 +1137,13 @@ class StackerForm(Form):
 
 
 # ============================================================
-# VECTOR HELPERS
+# VIEW-PLANE HELPERS
+# All layout maths is done in the VIEW's own axes (u = right, v = up),
+# so it behaves the same in drafting, section, elevation and plan views.
 # ============================================================
 
 TOL = 1e-7
-
-
-def _vlen(v):
-    return math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
-
-
-def _vunit(v):
-    L = _vlen(v)
-    if L < 1e-12:
-        return XYZ(0, 0, 0)
-    return XYZ(v.X / L, v.Y / L, v.Z / L)
+PLAN_TYPES = [ViewType.FloorPlan, ViewType.CeilingPlan, ViewType.EngineeringPlan]
 
 
 def _vsub(a, b):
@@ -1169,244 +1162,99 @@ def _vdot(a, b):
     return a.X * b.X + a.Y * b.Y + a.Z * b.Z
 
 
-def _clean_pts(pts, tol=TOL):
-    if not pts:
-        return []
-    out = [pts[0]]
-    for p in pts[1:]:
-        if _vlen(_vsub(p, out[-1])) > tol:
+def plane_origin(view):
+    origin = view.Origin
+    if view.ViewType in PLAN_TYPES and view.GenLevel is not None:
+        # line-based detail items must sit on the level of the plan
+        return XYZ(origin.X, origin.Y, view.GenLevel.ProjectElevation)
+    return origin
+
+
+def to_2d(view, p):
+    v = _vsub(p, plane_origin(view))
+    return (_vdot(v, view.RightDirection), _vdot(v, view.UpDirection))
+
+
+def to_3d(view, q):
+    return _vadd(plane_origin(view),
+                 _vadd(_vscale(view.RightDirection, q[0]),
+                       _vscale(view.UpDirection, q[1])))
+
+
+def _clean_2d(pts, tol=1e-6):
+    out = []
+    for p in pts:
+        if not out or math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) > tol:
             out.append(p)
     return out
 
 
-def ensure_path_left_to_right(pts):
-    if len(pts) < 2:
-        return pts
-    dx = pts[-1].X - pts[0].X
-    if abs(dx) < 1e-9:
-        if pts[-1].Y < pts[0].Y:
-            return list(reversed(pts))
-        return list(pts)
-    if dx < 0:
+def left_to_right(pts):
+    du = pts[-1][0] - pts[0][0]
+    if du < -1e-9 or (abs(du) <= 1e-9 and pts[-1][1] < pts[0][1]):
         return list(reversed(pts))
     return list(pts)
 
 
-def segment_dir(p0, p1):
-    return _vunit(_vsub(p1, p0))
-
-
-def segment_perp_down(p0, p1):
-    d = segment_dir(p0, p1)
-    return XYZ(d.Y, -d.X, 0.0)
-
-
-def project_to_view_plane(pt, view):
-    try:
-        origin = view.Origin
-        normal = view.ViewDirection
-        v = _vsub(pt, origin)
-        dist = _vdot(v, normal)
-        return XYZ(pt.X - normal.X * dist,
-                   pt.Y - normal.Y * dist,
-                   pt.Z - normal.Z * dist)
-    except:
-        return XYZ(pt.X, pt.Y, pt.Z)
-
-
-# ============================================================
-# OFFSET + LOOP BUILDING
-# ============================================================
-
-def offset_polyline_miter(pts, distance, miter_limit=4.0):
-    pts = _clean_pts(pts)
+def offset_path(pts, distance, miter_limit=4.0):
+    """Offset a 2D path. Positive = down, negative = up. Vertical end cuts."""
     n = len(pts)
-    if n < 2:
-        return list(pts)
-
-    norms = []
+    dirs = []
     for i in range(n - 1):
-        d = segment_dir(pts[i], pts[i + 1])
-        norms.append(XYZ(d.Y, -d.X, 0.0))
+        dx, dy = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+        length = math.hypot(dx, dy)
+        dirs.append((dx / length, dy / length))
+    norms = [(d[1], -d[0]) for d in dirs]
 
-    out = []
-    for i in range(n):
-        if i == 0:
-            out.append(_vadd(pts[0], _vscale(norms[0], distance)))
-        elif i == n - 1:
-            out.append(_vadd(pts[n - 1], _vscale(norms[n - 2], distance)))
-        else:
-            n0 = norms[i - 1]
-            n1 = norms[i]
-            avg = _vadd(n0, n1)
-            avg_len = _vlen(avg)
-            if avg_len < 1e-8:
-                out.append(_vadd(pts[i], _vscale(n0, distance)))
-                continue
-            miter = _vscale(avg, 1.0 / avg_len)
-            denom = _vdot(miter, n0)
-            if abs(denom) < 1e-6:
-                out.append(_vadd(pts[i], _vscale(n0, distance)))
-                continue
-            miter_dist = distance / denom
-            max_miter = abs(distance) * miter_limit
-            if abs(miter_dist) > max_miter:
-                miter_dist = math.copysign(max_miter, miter_dist)
-            out.append(_vadd(pts[i], _vscale(miter, miter_dist)))
+    def end(p, d, nm):
+        if abs(d[0]) > 1e-4:
+            return (p[0], p[1] - distance / d[0])
+        return (p[0] + nm[0] * distance, p[1] + nm[1] * distance)
+
+    out = [end(pts[0], dirs[0], norms[0])]
+    for i in range(1, n - 1):
+        n0, n1 = norms[i - 1], norms[i]
+        ax, ay = n0[0] + n1[0], n0[1] + n1[1]
+        length = math.hypot(ax, ay)
+        miter, md = n0, distance
+        if length > 1e-8:
+            m = (ax / length, ay / length)
+            denom = m[0] * n0[0] + m[1] * n0[1]
+            if abs(denom) > 1e-6:
+                miter = m
+                md = distance / denom
+                limit = abs(distance) * miter_limit
+                if abs(md) > limit:
+                    md = math.copysign(limit, md)
+        out.append((pts[i][0] + miter[0] * md, pts[i][1] + miter[1] * md))
+    out.append(end(pts[-1], dirs[-1], norms[-1]))
     return out
 
 
-def offset_polyline_miter_vertical_cuts(pts, distance, view, miter_limit=4.0):
-    pts = _clean_pts(pts)
-    n = len(pts)
-    if n < 2:
-        return list(pts)
-
-    right = view.RightDirection
-    up = view.UpDirection
-    origin = view.Origin
-
-    def to_2d(p):
-        v = _vsub(p, origin)
-        return (_vdot(v, right), _vdot(v, up))
-
-    def to_3d(u, v):
-        return _vadd(origin, _vadd(_vscale(right, u), _vscale(up, v)))
-
-    pts2d = [to_2d(p) for p in pts]
-
-    norms = []
-    for i in range(n - 1):
-        p0 = pts2d[i]
-        p1 = pts2d[i + 1]
-        dx = p1[0] - p0[0]
-        dy = p1[1] - p0[1]
-        L = math.sqrt(dx * dx + dy * dy)
-        if L < 1e-12:
-            d = (1.0, 0.0)
-        else:
-            d = (dx / L, dy / L)
-        norms.append((d[1], -d[0]))
-
-    out2d = []
-    for i in range(n):
-        if i == 0:
-            p0 = pts2d[0]
-            p1 = pts2d[1]
-            dx = p1[0] - p0[0]
-            dy = p1[1] - p0[1]
-            L = math.sqrt(dx * dx + dy * dy)
-            if L > 1e-12 and abs(dx) > 1e-4:
-                out2d.append((p0[0], p0[1] - distance * L / dx))
-            else:
-                n0 = norms[0]
-                out2d.append((p0[0] + n0[0] * distance, p0[1] + n0[1] * distance))
-        elif i == n - 1:
-            p_penult = pts2d[n - 2]
-            p_last = pts2d[n - 1]
-            dx = p_last[0] - p_penult[0]
-            dy = p_last[1] - p_penult[1]
-            L = math.sqrt(dx * dx + dy * dy)
-            if L > 1e-12 and abs(dx) > 1e-4:
-                out2d.append((p_last[0], p_last[1] - distance * L / dx))
-            else:
-                n_last = norms[n - 2]
-                out2d.append((p_last[0] + n_last[0] * distance,
-                              p_last[1] + n_last[1] * distance))
-        else:
-            n0 = norms[i - 1]
-            n1 = norms[i]
-            avg_x = n0[0] + n1[0]
-            avg_y = n0[1] + n1[1]
-            avg_len = math.sqrt(avg_x * avg_x + avg_y * avg_y)
-            if avg_len < 1e-8:
-                out2d.append((pts2d[i][0] + n0[0] * distance,
-                              pts2d[i][1] + n0[1] * distance))
-                continue
-            miter = (avg_x / avg_len, avg_y / avg_len)
-            denom = miter[0] * n0[0] + miter[1] * n0[1]
-            if abs(denom) < 1e-6:
-                out2d.append((pts2d[i][0] + n0[0] * distance,
-                              pts2d[i][1] + n0[1] * distance))
-                continue
-            miter_dist = distance / denom
-            max_miter = abs(distance) * miter_limit
-            if abs(miter_dist) > max_miter:
-                miter_dist = math.copysign(max_miter, miter_dist)
-            out2d.append((pts2d[i][0] + miter[0] * miter_dist,
-                          pts2d[i][1] + miter[1] * miter_dist))
-
-    return [to_3d(p[0], p[1]) for p in out2d]
-
-
-def make_closed_loop_from_ring(ring_pts):
-    clean = _clean_pts(ring_pts, tol=1e-7)
-    if len(clean) > 2 and _vlen(_vsub(clean[-1], clean[0])) <= 1e-7:
-        clean = clean[:-1]
-    if len(clean) < 3:
-        raise ValueError("Degenerate polygon")
+def make_loop(view, ring):
+    ring = _clean_2d(ring)
+    pts = [to_3d(view, q) for q in ring]
     loop = CurveLoop()
-    count = len(clean)
-    for i in range(count):
-        p0 = clean[i]
-        p1 = clean[(i + 1) % count]
-        if _vlen(_vsub(p1, p0)) <= 1e-9:
-            raise ValueError("Zero-length edge in ring")
-        loop.Append(Line.CreateBound(p0, p1))
+    for i in range(len(pts)):
+        loop.Append(Line.CreateBound(pts[i], pts[(i + 1) % len(pts)]))
     return loop
 
 
-def make_strip_loop(top_pts, bottom_pts):
-    top = _clean_pts(top_pts)
-    bot = _clean_pts(bottom_pts)
-    if len(top) < 2 or len(bot) < 2:
-        raise ValueError("Strip needs at least 2 points")
-    ring = []
-    ring.extend(top)
-    ring.extend(reversed(bot))
-    return make_closed_loop_from_ring(ring)
+def create_fr(fr_type_id, view, path, top_offset, height):
+    top = offset_path(path, top_offset)
+    bottom = offset_path(path, top_offset + height)
 
+    def region(ring):
+        loops = List[CurveLoop]()
+        loops.Add(make_loop(view, ring))
+        return FilledRegion.Create(doc, fr_type_id, view.Id, loops)
 
-def create_fr_strip(fr_type_id, view, path_pts, top_offset, height_feet):
-    path_pts = _clean_pts(path_pts)
-    if len(path_pts) < 2 or height_feet <= 1e-12:
-        return []
     try:
-        top_pts = offset_polyline_miter_vertical_cuts(path_pts, top_offset, view)
-        bottom_pts = offset_polyline_miter_vertical_cuts(
-            path_pts, top_offset + height_feet, view)
+        return [region(top + list(reversed(bottom)))]
     except Exception:
-        return []
-    top_pts = _clean_pts(top_pts)
-    bottom_pts = _clean_pts(bottom_pts)
-    if len(top_pts) < 2 or len(bottom_pts) < 2:
-        return []
-    try:
-        loop = make_strip_loop(top_pts, bottom_pts)
-        boundaries = List[CurveLoop]()
-        boundaries.Add(loop)
-        fr = FilledRegion.Create(doc, fr_type_id, view.Id, boundaries)
-        return [fr]
-    except Exception:
-        pass
-    regions = []
-    n = min(len(top_pts), len(bottom_pts))
-    for i in range(n - 1):
-        try:
-            a, b = top_pts[i], top_pts[i + 1]
-            a2, b2 = bottom_pts[i], bottom_pts[i + 1]
-            if _vlen(_vsub(b, a)) <= 1e-9:
-                continue
-            ring = [a, b, b2, a2]
-            loop = make_closed_loop_from_ring(ring)
-            boundaries = List[CurveLoop]()
-            boundaries.Add(loop)
-            fr = FilledRegion.Create(doc, fr_type_id, view.Id, boundaries)
-            if fr:
-                regions.append(fr)
-        except Exception:
-            continue
-    return regions
+        # sharp bends can self-intersect: fall back to one region per segment
+        return [region([top[i], top[i + 1], bottom[i + 1], bottom[i]])
+                for i in range(len(top) - 1)]
 
 
 # ============================================================
@@ -1452,195 +1300,72 @@ def _collect_points(geom_elem, points):
             continue
 
 
-def get_extent_along(element, view, origin, direction):
-    points = []
-    try:
-        opts = Options()
-        opts.View = view
-        opts.ComputeReferences = False
-        geom = element.get_Geometry(opts)
-        _collect_points(geom, points)
-    except:
-        pass
-    if len(points) >= 2:
-        projs = [_vdot(_vsub(p, origin), direction) for p in points]
-        return min(projs), max(projs)
-    try:
-        bb = element.get_BoundingBox(view)
-        if bb:
-            corners = [
-                XYZ(x, y, z)
-                for x in (bb.Min.X, bb.Max.X)
-                for y in (bb.Min.Y, bb.Max.Y)
-                for z in (bb.Min.Z, bb.Max.Z)
-            ]
-            projs = [_vdot(_vsub(c, origin), direction) for c in corners]
-            return min(projs), max(projs)
-    except:
-        pass
-    return 0.0, mm_to_feet(10)
-
-
 # ============================================================
 # DC PLACEMENT
 # ============================================================
 
-def get_or_create_sketch_plane(view):
-    sp = view.SketchPlane
-    if not sp:
-        try:
-            plane = Plane.CreateByNormalAndOrigin(view.ViewDirection, view.Origin)
-        except AttributeError:
-            plane = Plane(view.ViewDirection, view.Origin)
-        sp = SketchPlane.Create(doc, plane)
-        view.SketchPlane = sp
-    return sp
+def measure(element, view, origin, direction):
+    """(min, max, exact) of the element along direction, or None."""
+    points = []
+    try:
+        opts = Options()
+        opts.View = view
+        _collect_points(element.get_Geometry(opts), points)
+    except Exception:
+        points = []
+    exact = len(points) >= 2
+    if not exact:
+        bb = element.get_BoundingBox(view)
+        if bb is None:
+            return None
+        points = [XYZ(x, y, z) for x in (bb.Min.X, bb.Max.X)
+                  for y in (bb.Min.Y, bb.Max.Y) for z in (bb.Min.Z, bb.Max.Z)]
+    values = [_vdot(_vsub(p, origin), direction) for p in points]
+    return min(values), max(values), exact
 
 
-def place_dc_per_segment(dc_type_id, view, path_pts, top_offset):
+def place_dc(dc_type_id, view, path, top_offset):
+    """Place a detail component on every segment, its TOP on the offset path.
+    Returns (instances, thickness in feet, thickness is reliable)."""
     symbol = doc.GetElement(dc_type_id)
     if not symbol.IsActive:
         symbol.Activate()
         doc.Regenerate()
+    line_based = "Curve" in symbol.Family.FamilyPlacementType.ToString()
 
-    top_path = offset_polyline_miter(path_pts, top_offset)
-    top_path = _clean_pts(top_path)
-    placement = ""
-    try:
-        placement = symbol.Family.FamilyPlacementType.ToString()
-    except:
-        pass
-
-    instances = []
-    max_h = mm_to_feet(1)
-
-    for i in range(len(top_path) - 1):
-        a, b = top_path[i], top_path[i + 1]
-        if _vlen(_vsub(b, a)) < 1e-6:
+    pts = offset_path(path, top_offset)
+    instances, thickness, reliable = [], 0.0, True
+    for i in range(len(pts) - 1):
+        du, dv = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+        length = math.hypot(du, dv)
+        if length <= app.ShortCurveTolerance:
             continue
-
-        local_down = segment_perp_down(a, b)
-        inst = None
-        try:
-            if "Curve" in placement or "Line" in placement:
-                line = Line.CreateBound(a, b)
-                inst = doc.Create.NewFamilyInstance(line, symbol, view)
-        except:
-            inst = None
-
-        if inst is None:
-            mid = XYZ((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5, (a.Z + b.Z) * 0.5)
-            base_dir = _vunit(_vsub(b, a))
-            angle = math.atan2(base_dir.Y, base_dir.X)
-            try:
-                inst = doc.Create.NewFamilyInstance(mid, symbol, view)
-                if abs(angle) > 1e-6:
-                    axis = Line.CreateBound(mid, _vadd(mid, XYZ(0, 0, 1)))
-                    ElementTransformUtils.RotateElement(doc, inst.Id, axis, angle)
-            except:
-                try:
-                    sp = get_or_create_sketch_plane(view)
-                    inst = doc.Create.NewFamilyInstance(
-                        mid, symbol, sp, StructuralType.NonStructural)
-                    if abs(angle) > 1e-6:
-                        axis = Line.CreateBound(mid, _vadd(mid, view.ViewDirection))
-                        ElementTransformUtils.RotateElement(doc, inst.Id, axis, angle)
-                except:
-                    continue
-
-        if inst:
-            doc.Regenerate()
-            min_p, max_p = get_extent_along(inst, view, a, local_down)
-            if abs(min_p) > 1e-4:
-                shift_vec = _vscale(local_down, -min_p)
-                ElementTransformUtils.MoveElement(doc, inst.Id, shift_vec)
-                doc.Regenerate()
-                min_p, max_p = get_extent_along(inst, view, a, local_down)
-            seg_h = max_p - min_p
-            if seg_h > max_h:
-                max_h = seg_h
-            instances.append(inst)
-
-    if not instances:
-        return [], mm_to_feet(10)
-    return instances, max_h
-
-
-def place_dc_on_path(dc_type_id, view, path_pts, top_offset, angle_ref_dir):
-    symbol = doc.GetElement(dc_type_id)
-    if not symbol.IsActive:
-        symbol.Activate()
-        doc.Regenerate()
-
-    top_path = offset_polyline_miter(path_pts, top_offset)
-    top_path = _clean_pts(top_path)
-    p0, p1 = top_path[0], top_path[-1]
-    base_dir = _vunit(_vsub(p1, p0))
-    if _vlen(base_dir) < 1e-9:
-        base_dir = angle_ref_dir
-    angle = math.atan2(base_dir.Y, base_dir.X)
-    mid = XYZ((p0.X + p1.X) * 0.5, (p0.Y + p1.Y) * 0.5, (p0.Z + p1.Z) * 0.5)
-
-    placement = ""
-    try:
-        placement = symbol.Family.FamilyPlacementType.ToString()
-    except:
-        pass
-
-    instance = None
-    placed_on_curve = False
-    if "Curve" in placement or "Line" in placement:
-        try:
-            if _vlen(_vsub(p1, p0)) > 1e-6:
-                line = Line.CreateBound(p0, p1)
-                instance = doc.Create.NewFamilyInstance(line, symbol, view)
-                placed_on_curve = True
-        except:
-            instance = None
-
-    if instance is None:
-        try:
-            if "WorkPlane" in placement:
-                sp = get_or_create_sketch_plane(view)
-                instance = doc.Create.NewFamilyInstance(
-                    mid, symbol, sp, StructuralType.NonStructural)
-            else:
-                instance = doc.Create.NewFamilyInstance(mid, symbol, view)
-        except:
-            try:
-                sp = get_or_create_sketch_plane(view)
-                instance = doc.Create.NewFamilyInstance(
-                    mid, symbol, sp, StructuralType.NonStructural)
-            except:
-                try:
-                    line = Line.CreateBound(p0, p1)
-                    instance = doc.Create.NewFamilyInstance(line, symbol, view)
-                    placed_on_curve = True
-                except:
-                    return None, mm_to_feet(10)
-
-    if instance and not placed_on_curve and abs(angle) > 1e-6:
-        try:
-            axis = Line.CreateBound(mid, _vadd(mid, XYZ(0, 0, 1)))
-            ElementTransformUtils.RotateElement(doc, instance.Id, axis, angle)
-        except:
-            try:
+        a, b = to_3d(view, pts[i]), to_3d(view, pts[i + 1])
+        down = _vadd(_vscale(view.RightDirection, dv / length),
+                     _vscale(view.UpDirection, -du / length))
+        if line_based:
+            inst = doc.Create.NewFamilyInstance(
+                Line.CreateBound(a, b), symbol, view)
+        else:
+            mid = _vscale(_vadd(a, b), 0.5)
+            inst = doc.Create.NewFamilyInstance(mid, symbol, view)
+            angle = math.atan2(dv, du)
+            if abs(angle) > 1e-6:
                 axis = Line.CreateBound(mid, _vadd(mid, view.ViewDirection))
-                ElementTransformUtils.RotateElement(doc, instance.Id, axis, angle)
-            except:
-                pass
-
-    doc.Regenerate()
-    meas_down = segment_perp_down(p0, p1)
-    min_p, max_p = get_extent_along(instance, view, p0, meas_down)
-    if abs(min_p) > 1e-4:
-        shift_vec = _vscale(meas_down, -min_p)
-        ElementTransformUtils.MoveElement(doc, instance.Id, shift_vec)
+                ElementTransformUtils.RotateElement(doc, inst.Id, axis, angle)
         doc.Regenerate()
-        min_p, max_p = get_extent_along(instance, view, p0, meas_down)
-
-    height = max(max_p - min_p, mm_to_feet(1))
-    return instance, height
+        extent = measure(inst, view, a, down)
+        if extent is None:
+            reliable = False
+        else:
+            low, high, exact = extent
+            reliable = reliable and exact
+            if abs(low) > 1e-5:
+                ElementTransformUtils.MoveElement(
+                    doc, inst.Id, _vscale(down, -low))
+            thickness = max(thickness, high - low)
+        instances.append(inst)
+    return instances, thickness, reliable
 
 
 # ============================================================
@@ -1648,77 +1373,77 @@ def place_dc_on_path(dc_type_id, view, path_pts, top_offset, angle_ref_dir):
 # ============================================================
 
 def place_stack_on_path(stack_items, path_pts, view):
-    path_pts = [project_to_view_plane(p, view) for p in path_pts]
-    path_pts = ensure_path_left_to_right(path_pts)
-    path_pts = _clean_pts(path_pts)
-
-    if len(path_pts) < 2:
+    path = _clean_2d([to_2d(view, p) for p in path_pts])
+    if len(path) < 2:
         TaskDialog.Show("Error", "Need at least 2 distinct points.")
         return
+    path = left_to_right(path)
 
-    ref_dir = segment_dir(path_pts[0], path_pts[1])
-    current_offset = 0.0
-    placed = []
-
+    current = 0.0
+    placed, notes = [], []
     t = Transaction(doc, "Place Detail Stack (Multi-Point Path)")
     t.Start()
     try:
         for item in stack_items:
-            layer_start_offset = current_offset
-
+            layer_top = current
             if item['type'] == 'FR':
                 h = mm_to_feet(item['height_mm'])
-                frs = create_fr_strip(
-                    item['element_id'], view, path_pts, current_offset, h)
-                placed.extend(frs)
-                current_offset += h
-
-            elif item['type'] == 'DC':
-                user_h = item.get('height_mm', 0) or 0
-                if len(path_pts) > 2:
-                    insts, comp_h = place_dc_per_segment(
-                        item['element_id'], view, path_pts, current_offset)
-                    placed.extend(insts)
+                placed.extend(create_fr(
+                    item['element_id'], view, path, current, h))
+                current += h
+            else:
+                insts, measured, reliable = place_dc(
+                    item['element_id'], view, path, current)
+                placed.extend(insts)
+                typed = item.get('height_mm', 0) or 0
+                if typed > 0:
+                    current += mm_to_feet(typed)
                 else:
-                    inst, comp_h = place_dc_on_path(
-                        item['element_id'], view, path_pts,
-                        current_offset, ref_dir)
-                    if inst:
-                        placed.append(inst)
-                if user_h > 0:
-                    current_offset += mm_to_feet(user_h)
-                else:
-                    current_offset += comp_h
+                    current += measured
+                    notes.append("{}: auto thickness {:.1f} mm{}".format(
+                        item['name'], feet_to_mm(measured),
+                        "" if reliable else " (approximate - type H(mm))"))
 
-            # WATERPROOFING DC — offset from top of this layer
-            sub_dc_id = item.get('sub_dc_id')
-            if sub_dc_id:
-                sub_off_mm = item.get('sub_offset_mm', 0.0) or 0.0
-                sub_off_ft = layer_start_offset + mm_to_feet(sub_off_mm)
-                if len(path_pts) > 2:
-                    sub_insts, _ = place_dc_per_segment(
-                        sub_dc_id, view, path_pts, sub_off_ft)
-                    placed.extend(sub_insts)
-                else:
-                    sub_inst, _ = place_dc_on_path(
-                        sub_dc_id, view, path_pts, sub_off_ft, ref_dir)
-                    if sub_inst:
-                        placed.append(sub_inst)
+            # waterproofing overlay: does not change the layer positions
+            sub_id = item.get('sub_dc_id')
+            if sub_id:
+                off = mm_to_feet(item.get('sub_offset_mm', 0.0) or 0.0)
+                insts, _, _ = place_dc(sub_id, view, path, layer_top + off)
+                placed.extend(insts)
 
-        t.Commit()
+        if t.Commit() != TransactionStatus.Committed:
+            raise Exception("Revit did not commit the stack.")
         TaskDialog.Show(
             "Detail Stacker - Complete",
-            "Placed {} elements along {}-point path.\n"
-            "Total stack height: {:.1f} mm\n"
-            "Layers are top-down with no gaps.\n"
-            "Filled Region ends are vertical.".format(
-                len(placed), len(path_pts), feet_to_mm(current_offset)))
+            "Placed {} elements. Total stack height: {:.1f} mm\n\n{}".format(
+                len(placed), feet_to_mm(current), "\n".join(notes)))
     except Exception as ex:
         if t.HasStarted() and not t.HasEnded():
             t.RollBack()
         TaskDialog.Show(
             "Error",
             "Failed:\n{}\n\n{}".format(str(ex), traceback.format_exc()))
+
+
+# ============================================================
+# WORK PLANE  (sections / elevations cannot pick points without one)
+# ============================================================
+
+def prepare_work_plane(view):
+    if view.ViewType == ViewType.DraftingView:
+        return True
+    t = Transaction(doc, "Detail Stacker work plane")
+    t.Start()
+    try:
+        plane = Plane.CreateByNormalAndOrigin(
+            view.ViewDirection, plane_origin(view))
+        view.SketchPlane = SketchPlane.Create(doc, plane)
+        t.Commit()
+        return True
+    except Exception as ex:
+        t.RollBack()
+        TaskDialog.Show("Error", "Could not set the work plane:\n{}".format(ex))
+        return False
 
 
 # ============================================================
@@ -1740,7 +1465,6 @@ def pick_path_points(view):
             prompt = ("Pick path point #{}  |  ESC when done ({} so far)").format(
                 len(points) + 1, len(points))
             pt = sel.PickPoint(prompt)
-            pt = project_to_view_plane(pt, view)
             points.append(pt)
         except Exception as ex:
             name = type(ex).__name__
@@ -1749,7 +1473,6 @@ def pick_path_points(view):
                 break
             TaskDialog.Show("Error", "Point pick failed:\n{}".format(str(ex)))
             return None
-    points = _clean_pts(points)
     if len(points) < 2:
         TaskDialog.Show(
             "Not enough points",
@@ -1779,6 +1502,9 @@ def main():
         return
 
     stack_items = form.result
+    if not prepare_work_plane(view):
+        return
+
     path_pts = pick_path_points(view)
     if not path_pts:
         return
