@@ -1,0 +1,11 @@
+title: "Planting Edges"
+author: "Jesto Joy"
+tooltip: |
+  Adjusts the points of inner floors/toposolids to follow the slope of the surrounding elements, with an up or down offset.
+  
+  How to Use:
+  • Run "Planting Edges".
+  • Select the outside (source) floors/toposolids, then click Finish.
+  • Select all the inside floors/toposolids to edit, then click Finish.
+  • Type the offset in mm (+ up, - down, 0 flush).
+  • Only existing points move; no new points are added.
