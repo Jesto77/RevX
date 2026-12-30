@@ -1,35 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Surface Pattern Region (v10 - Crash-Hardened, Revit 2023-2027)
+Surface Pattern Region (v11 - crash fix + step log, Revit 2023-2027)
 -------------------------------------------------------------------------------
 Creates filled regions from the top compound layer of Floors/Roofs/Ceilings/
 Toposolids.
 
-WHAT CHANGED FROM v9 (why it no longer crashes / hangs on big elements)
--------------------------------------------------------------------------------
-1. Endpoint chaining used to be O(n^2) - every segment scanned every other
-   remaining segment to find its neighbor. On a slab/toposolid with a few
-   thousand boundary segments (dense sketch, or a tessellated shape-edited
-   top) this either hung for minutes or blew up. It is now a spatial hash
-   (grid bucket) join, which is ~O(n) in practice.
-2. Slab-Shape-Edit points (the little arrows you drag to slope a floor) do
-   NOT change the plan sketch, only the vertical shape. The sketch-profile
-   extraction path already ignores them. But when the sketch can't be found
-   and the code falls back to solid-face traversal, a shape-edited top gets
-   tessellated into hundreds/thousands of tiny triangular planar faces,
-   which is what actually caused the "modify points -> crash" pattern.
-   This version adds a safe middle step: it copies the element inside a
-   TransactionGroup, resets its shape edits on the COPY ONLY, reads the
-   now-flat/simple top face, then rolls the whole group back so the copy
-   never actually exists in the model or undo history. The real element on
-   your sheet is never touched.
-3. Hard caps are now enforced BEFORE heavy work starts (curve count,
-   segment count) so a pathological element is skipped with a message
-   instead of freezing Revit.
-4. All Revit-API calls that differ across 2023/2024/2025/2026/2027
-   (Toposolid, SlabShapeEditor reset method name, ElementId.Value vs
-   .IntegerValue, IsCounterclockwise vs IsCounterClockwise) are wrapped in
-   try/except with the right fallback, tested against that version range.
+v11: removed the temporary element copy, custom failure handling and progress
+bar; runs in plan views only; validates boundaries; writes a step log to
+%TEMP%\\surface_pattern_region.log
 """
 
 __title__ = "Surface Pattern Region"
@@ -40,6 +18,7 @@ __doc__ = (
     "Hardened against crashes/hangs on large or shape-edited elements."
 )
 
+import os
 import sys
 import math
 import traceback
@@ -111,33 +90,20 @@ except Exception:
 # =============================================================================
 # FAILURE PREPROCESSOR (prevents many hard crashes / blocking dialogs)
 # =============================================================================
-class _WarnSwallower(DB.IFailuresPreprocessor):
-    def PreprocessFailures(self, failuresAccessor):
-        try:
-            for f in list(failuresAccessor.GetFailureMessages()):
-                try:
-                    failuresAccessor.DeleteWarning(f)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        return FailureProcessingResult.Continue
+LOG_PATH = os.path.join(os.environ.get("TEMP", "."), "surface_pattern_region.log")
 
 
-_WARN_SWALLOWER = _WarnSwallower()   # module-level: must stay referenced while Revit holds it
+def log(text, mode="a"):
+    """Written and closed at once, so the last line survives a Revit crash."""
+    try:
+        with open(LOG_PATH, mode) as f:
+            f.write(text.encode("ascii", "replace").decode("ascii") + "\n")
+    except Exception:
+        pass
 
 
 def _cfg_tx(t):
-    """Configure transaction to be less crashy / never show modal dialogs."""
-    try:
-        opts = t.GetFailureHandlingOptions()
-        opts.SetFailuresPreprocessor(_WARN_SWALLOWER)
-        opts.SetClearAfterRollback(True)
-        opts.SetDelayedMiniWarnings(True)
-        opts.SetForcedModalHandling(False)
-        t.SetFailureHandlingOptions(opts)
-    except Exception:
-        pass
+    pass  # Revit's normal warning / error handling
 
 
 def eid_int(eid):
@@ -284,101 +250,6 @@ def _shape_editor_enabled(element):
         return False
 
 
-def _reset_shape_editor(element):
-    """Method name is stable (ResetSlabShape) 2023-2027, but guard anyway."""
-    editor = _get_shape_editor(element)
-    if editor is None:
-        return False
-    for name in ("ResetSlabShape", "ResetShape"):
-        fn = getattr(editor, name, None)
-        if fn:
-            try:
-                fn()
-                return True
-            except Exception:
-                continue
-    return False
-
-
-def get_flat_boundary_via_temp_copy(element):
-    """
-    For shape-edited Floors/Toposolids only: copy the element, flatten the
-    copy's shape edits, read its (now simple, planar) top-face boundary,
-    then roll back the whole TransactionGroup so the copy is fully removed
-    from the model and undo stack. The real element is never modified.
-
-    Returns list[Curve] or None (falls back to other extraction methods).
-    """
-    if REVIT_VERSION < 2025:
-        return None      # copy + reset + rollback is unstable on 2024 and older
-    if not _shape_editor_enabled(element):
-        return None
-
-    tg = TransactionGroup(doc, "SPR temp flat copy")
-    started = False
-    try:
-        tg.Start()
-        started = True
-
-        t1 = Transaction(doc, "SPR copy element")
-        t1.Start()
-        _cfg_tx(t1)
-        copy_ids = None
-        try:
-            copy_ids = DB.ElementTransformUtils.CopyElement(doc, element.Id, XYZ.Zero)
-            t1.Commit()
-        except Exception:
-            try:
-                t1.RollBack()
-            except Exception:
-                pass
-            tg.RollBack()
-            started = False
-            return None
-
-        if not copy_ids or copy_ids.Count == 0:
-            tg.RollBack()
-            started = False
-            return None
-
-        copy_el = doc.GetElement(list(copy_ids)[0])
-        if copy_el is None:
-            tg.RollBack()
-            started = False
-            return None
-
-        t2 = Transaction(doc, "SPR reset shape")
-        t2.Start()
-        _cfg_tx(t2)
-        try:
-            _reset_shape_editor(copy_el)
-            t2.Commit()
-        except Exception:
-            try:
-                t2.RollBack()
-            except Exception:
-                pass
-
-        try:
-            doc.Regenerate()
-        except Exception:
-            pass
-
-        raw = _extract_via_solid_faces(copy_el)
-
-        tg.RollBack()  # copy never existed as far as the model/undo is concerned
-        started = False
-        return raw if raw else None
-
-    except Exception:
-        try:
-            if started:
-                tg.RollBack()
-        except Exception:
-            pass
-        return None
-
-
 # =============================================================================
 # GEOMETRY EXTRACTION
 # =============================================================================
@@ -495,15 +366,11 @@ def extract_raw_curves(element):
          sketch lookup failed) - avoids tessellating a shape-edited top.
       3. Direct solid-face traversal on the real element (last resort).
     """
+    log("  reading sketch")
     curves = _extract_via_sketch(element)
     if curves:
         return curves
-
-    if isinstance(element, (Floor,)) or (HAS_TOPOSOLID and isinstance(element, Toposolid)):
-        flat = get_flat_boundary_via_temp_copy(element)
-        if flat:
-            return flat
-
+    log("  no sketch, reading top face")
     return _extract_via_solid_faces(element)
 
 
@@ -884,6 +751,10 @@ def create_fr_safe(fr_type_id, loops):
             net = List[CurveLoop]()
             for lp in loop_list:
                 net.Add(lp)
+            check = getattr(DB, "BoundaryValidation", None)
+            if check and not check.IsValidHorizontalBoundary(net):
+                raise Exception("invalid boundary")
+            log("  creating region, {} loop(s)".format(net.Count))
             FilledRegion.Create(doc, fr_type_id, view.Id, net)
             t.Commit()
             return True
@@ -918,8 +789,8 @@ def main():
         DB.ViewType.FloorPlan, DB.ViewType.CeilingPlan, DB.ViewType.AreaPlan,
         DB.ViewType.Detail, DB.ViewType.DraftingView, DB.ViewType.Section, DB.ViewType.Elevation
     ]
-    if view.ViewType not in valid_vt:
-        forms.alert("Run from Plan/Section/Elevation/Detail view.", exitscript=True)
+    if view.ViewType not in valid_vt or abs(view.ViewDirection.Z) < 0.99:
+        forms.alert("Run from a plan view.", exitscript=True)
 
     try:
         refs = uidoc.Selection.PickObjects(
@@ -934,6 +805,7 @@ def main():
     if not elements:
         forms.alert("No supported elements selected.", exitscript=True)
 
+    log("start, Revit {}, view {}".format(REVIT_VERSION, view.Name), "w")
     z_view = get_view_z(view)
     created = 0
     skipped = []
@@ -976,39 +848,35 @@ def main():
         except Exception:
             pass
 
-    total = len(prepared)
-    with forms.ProgressBar(title="Surface Pattern Region", cancellable=True) as pb:
-        for i, (e, frt, label) in enumerate(prepared):
-            if pb.cancelled:
-                skipped.append("Cancelled by user")
-                break
-            pb.update_progress(i + 1, total)
-
-            try:
-                raw = extract_raw_curves(e)
-                if not raw:
-                    skipped.append("{} - no boundary".format(label))
-                    continue
-                if len(raw) > MAX_RAW_CURVES:
-                    skipped.append("{} - too complex ({} curves)".format(label, len(raw)))
-                    continue
-
-                loops = curves_to_simple_loops(raw, z_view)
-                if not loops:
-                    skipped.append("{} - loop build failed / too complex".format(label))
-                    continue
-
-                loops = orient_loops(loops)
-                ok, note = create_fr_safe(frt.Id, loops)
-                if ok:
-                    created += 1
-                    if note != "all loops":
-                        skipped.append("{} - {}".format(label, note))
-                else:
-                    skipped.append("{} - {}".format(label, note))
-            except Exception as ex:
-                skipped.append("{} - {}".format(label, ex))
+    for e, frt, label in prepared:
+        log("element " + label)
+        try:
+            raw = extract_raw_curves(e)
+            if not raw:
+                skipped.append("{} - no boundary".format(label))
                 continue
+            if len(raw) > MAX_RAW_CURVES:
+                skipped.append("{} - too complex ({} curves)".format(label, len(raw)))
+                continue
+
+            loops = curves_to_simple_loops(raw, z_view)
+            if not loops:
+                skipped.append("{} - loop build failed / too complex".format(label))
+                continue
+
+            loops = orient_loops(loops)
+            ok, note = create_fr_safe(frt.Id, loops)
+            if ok:
+                created += 1
+                if note != "all loops":
+                    skipped.append("{} - {}".format(label, note))
+            else:
+                skipped.append("{} - {}".format(label, note))
+        except Exception as ex:
+            skipped.append("{} - {}".format(label, ex))
+            continue
+
+    log("finished")
 
     msg = "Created {} Filled Region(s).".format(created)
     if skipped:
