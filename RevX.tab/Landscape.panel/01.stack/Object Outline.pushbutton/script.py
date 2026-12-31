@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Surface Pattern Region (v11 - crash fix + step log, Revit 2023-2027)
+Surface Pattern Region (v12 - faster, dense hatch guard, Revit 2023-2027)
 -------------------------------------------------------------------------------
 Creates filled regions from the top compound layer of Floors/Roofs/Ceilings/
 Toposolids.
@@ -74,6 +74,7 @@ GAP_TOLERANCE = 0.05                 # ~15mm join tolerance
 AREA_MIN = 0.05                      # ignore tiny slivers (ft^2)
 MAX_RAW_CURVES = 20000               # hard skip above this (was 3000)
 MAX_SEGMENTS_TOTAL = 40000           # hard skip above this (was 5000)
+MAX_PATTERN_PIECES = 100000          # denser hatches are left out (Revit stalls)
 
 try:
     SHORT_CURVE_TOLERANCE = float(doc.Application.ShortCurveTolerance)
@@ -685,6 +686,40 @@ def _apply_patterns(frt, fg_pat, fg_col, bg_pat, bg_col):
         safe_set(frt, "Color", fg_col)
 
 
+def _same_patterns(frt, fg_pat, bg_pat):
+    try:
+        none = ElementId.InvalidElementId
+        return (eid_int(frt.ForegroundPatternId) == eid_int(fg_pat.Id if fg_pat else none)
+                and eid_int(frt.BackgroundPatternId) == eid_int(bg_pat.Id if bg_pat else none))
+    except Exception:
+        return False
+
+
+def pattern_pieces(pattern_element, area):
+    """Rough number of lines / dashes Revit must draw to hatch `area` (sq ft)."""
+    if pattern_element is None:
+        return 0
+    try:
+        pattern = pattern_element.GetFillPattern()
+        if pattern.IsSolidFill:
+            return 0
+        scale = 1.0
+        if pattern.Target == DB.FillPatternTarget.Drafting:
+            scale = float(view.Scale)  # drafting patterns grow with view scale
+        total = 0.0
+        for grid in pattern.GetFillGrids():
+            spacing = max(abs(grid.Offset) * scale, 1e-4)
+            dashes = list(grid.GetSegments())
+            if dashes:
+                period = max(sum(abs(d) for d in dashes) * scale, 1e-4)
+                total += area / (spacing * period) * ((len(dashes) + 1) // 2)
+            else:
+                total += math.sqrt(area) / spacing
+        return int(total)
+    except Exception:
+        return 0
+
+
 def get_or_create_fr_type(name, fg_pat, fg_col, bg_pat, bg_col):
     all_frt = list(FilteredElementCollector(doc).OfClass(FilledRegionType).ToElements())
     if not all_frt:
@@ -692,7 +727,8 @@ def get_or_create_fr_type(name, fg_pat, fg_col, bg_pat, bg_col):
     for frt in all_frt:
         try:
             if frt.Name == name:
-                _apply_patterns(frt, fg_pat, fg_col, bg_pat, bg_col)
+                if not _same_patterns(frt, fg_pat, bg_pat):
+                    _apply_patterns(frt, fg_pat, fg_col, bg_pat, bg_col)
                 return frt
         except Exception:
             continue
@@ -742,43 +778,25 @@ def delete_existing_of_types(type_ids):
 def create_fr_safe(fr_type_id, loops):
     if not loops:
         return False, "no loops"
-
-    def _try(loop_list):
-        t = Transaction(doc, "FR place")
-        t.Start()
-        _cfg_tx(t)
+    check = getattr(DB, "BoundaryValidation", None)
+    attempts = [(loops, "all loops")]
+    if len(loops) > 1:
+        attempts.append((loops[:1], "outer only"))
+    reason = "create failed"
+    for chosen, note in attempts:
         try:
             net = List[CurveLoop]()
-            for lp in loop_list:
+            for lp in chosen:
                 net.Add(lp)
-            check = getattr(DB, "BoundaryValidation", None)
             if check and not check.IsValidHorizontalBoundary(net):
-                raise Exception("invalid boundary")
+                reason = "invalid boundary"
+                continue
             log("  creating region, {} loop(s)".format(net.Count))
             FilledRegion.Create(doc, fr_type_id, view.Id, net)
-            t.Commit()
-            return True
-        except Exception:
-            try:
-                if t.HasStarted() and not t.HasEnded():
-                    t.RollBack()
-            except Exception:
-                pass
-            return False
-
-    if len(loops) <= MAX_LOOPS_PER_ELEMENT and _try(loops):
-        return True, "all loops"
-
-    if _try([loops[0]]):
-        return True, "outer only"
-
-    ok_n = 0
-    for lp in loops[:MAX_LOOPS_PER_ELEMENT]:
-        if _try([lp]):
-            ok_n += 1
-    if ok_n:
-        return True, "individual {}/{}".format(ok_n, len(loops))
-    return False, "create failed"
+            return True, note
+        except Exception as ex:
+            reason = str(ex)
+    return False, reason
 
 
 # =============================================================================
@@ -809,46 +827,12 @@ def main():
     z_view = get_view_z(view)
     created = 0
     skipped = []
-    type_ids = set()
 
-    prepared = []
-    t = Transaction(doc, "FR prepare types")
-    t.Start()
-    _cfg_tx(t)
-    try:
-        for e in elements:
-            label = "{} [{}]".format(e.GetType().Name, eid_int(e.Id))
-            try:
-                tname = get_type_name(e) + SUFFIX
-                mat = get_top_layer_material(e)
-                fg_p, fg_c = get_surface_pattern(mat, True)
-                bg_p, bg_c = get_surface_pattern(mat, False)
-                frt = get_or_create_fr_type(tname, fg_p, fg_c, bg_p, bg_c)
-                type_ids.add(frt.Id)
-                prepared.append((e, frt, label))
-            except Exception as ex:
-                skipped.append("{} prep: {}".format(label, ex))
-        t.Commit()
-    except Exception as ex:
-        try:
-            t.RollBack()
-        except Exception:
-            pass
-        forms.alert("Type prep failed:\n{}".format(ex), exitscript=True)
-
-    t = Transaction(doc, "FR clear old")
-    t.Start()
-    _cfg_tx(t)
-    try:
-        delete_existing_of_types(type_ids)
-        t.Commit()
-    except Exception:
-        try:
-            t.RollBack()
-        except Exception:
-            pass
-
-    for e, frt, label in prepared:
+    # 1. outlines (no model changes)
+    shapes = []
+    areas = {}
+    for e in elements:
+        label = "{} [{}]".format(e.GetType().Name, eid_int(e.Id))
         log("element " + label)
         try:
             raw = extract_raw_curves(e)
@@ -858,23 +842,64 @@ def main():
             if len(raw) > MAX_RAW_CURVES:
                 skipped.append("{} - too complex ({} curves)".format(label, len(raw)))
                 continue
-
             loops = curves_to_simple_loops(raw, z_view)
             if not loops:
                 skipped.append("{} - loop build failed / too complex".format(label))
                 continue
-
             loops = orient_loops(loops)
-            ok, note = create_fr_safe(frt.Id, loops)
+            tname = get_type_name(e) + SUFFIX
+            areas[tname] = areas.get(tname, 0.0) + abs(loop_area_2d(loops[0]))
+            shapes.append((e, tname, loops, label))
+        except Exception as ex:
+            skipped.append("{} - {}".format(label, ex))
+
+    if not shapes:
+        forms.alert("Nothing to create.\n\n" + "\n".join(skipped[:15]), exitscript=True)
+
+    # 2. types, clean up and regions, so Revit rebuilds only once
+    t = Transaction(doc, "Surface Pattern Region")
+    t.Start()
+    try:
+        types = {}
+        for e, tname, loops, label in shapes:
+            if tname in types:
+                continue
+            log("type " + tname)
+            mat = get_top_layer_material(e)
+            fg_p, fg_c = get_surface_pattern(mat, True)
+            bg_p, bg_c = get_surface_pattern(mat, False)
+            for which, pat in (("foreground", fg_p), ("background", bg_p)):
+                pieces = pattern_pieces(pat, areas[tname])
+                log("  {} pattern: {}, about {} pieces".format(
+                    which, pat.Name if pat else "none", pieces))
+                if pieces > MAX_PATTERN_PIECES:
+                    skipped.append("{}: {} hatch '{}' left out, too dense (about {} "
+                                   "lines)".format(tname, which, pat.Name, pieces))
+                    if which == "foreground":
+                        fg_p = None
+                    else:
+                        bg_p = None
+            types[tname] = get_or_create_fr_type(tname, fg_p, fg_c, bg_p, bg_c)
+
+        log("removing old regions")
+        delete_existing_of_types([types[n].Id for n in types])
+
+        for e, tname, loops, label in shapes:
+            log("region " + label)
+            ok, note = create_fr_safe(types[tname].Id, loops)
             if ok:
                 created += 1
                 if note != "all loops":
                     skipped.append("{} - {}".format(label, note))
             else:
                 skipped.append("{} - {}".format(label, note))
-        except Exception as ex:
-            skipped.append("{} - {}".format(label, ex))
-            continue
+
+        log("saving (Revit draws the hatches now)")
+        t.Commit()
+    except Exception as ex:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        forms.alert("Nothing was changed:\n{}".format(ex), exitscript=True)
 
     log("finished")
 
